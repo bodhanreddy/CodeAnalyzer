@@ -1,0 +1,106 @@
+[
+ {
+  "rule": "SEC-003",
+  "file": "auth_service.py",
+  "line": 5,
+  "symbol": null,
+  "severity": "critical",
+  "confidence": "medium"
+ },
+ {
+  "rule": "SEC-002",
+  "file": "auth_service.py",
+  "line": 10,
+  "symbol": "run_diagnostic",
+  "severity": "high",
+  "confidence": "medium"
+ },
+ {
+  "rule": "SEC-004",
+  "file": "auth_service.py",
+  "line": 15,
+  "symbol": "query_user",
+  "severity": "critical",
+  "confidence": "medium"
+ },
+ {
+  "rule": "SEC-005",
+  "file": "auth_service.py",
+  "line": 20,
+  "symbol": "load_session",
+  "severity": "high",
+  "confidence": "medium"
+ },
+ {
+  "rule": "SEC-001",
+  "file": "auth_service.py",
+  "line": 25,
+  "symbol": "evaluate_rule",
+  "severity": "critical",
+  "confidence": "medium"
+ },
+ {
+  "rule": "DEF-002",
+  "file": "auth_service.py",
+  "line": 26,
+  "symbol": "evaluate_rule",
+  "severity": "medium",
+  "confidence": "medium"
+ },
+ {
+  "rule": "DEF-005",
+  "file": "data_processor.py",
+  "line": 1,
+  "symbol": null,
+  "severity": "low",
+  "confidence": "high"
+ },
+ {
+  "rule": "DEF-001",
+  "file": "data_processor.py",
+  "line": 4,
+  "symbol": "append_tag",
+  "severity": "high",
+  "confidence": "high"
+ },
+ {
+  "rule": "OPT-004",
+  "file": "data_processor.py",
+  "line": 11,
+  "symbol": "total_positive_squares",
+  "severity": "medium",
+  "confidence": "medium"
+ },
+ {
+  "rule": "OPT-002",
+  "file": "data_processor.py",
+  "line": 18,
+  "symbol": "find_common_ids",
+  "severity": "high",
+  "confidence": "low"
+ },
+ {
+  "rule": "OPT-003",
+  "file": "data_processor.py",
+  "line": 25,
+  "symbol": "index_records",
+  "severity": "low",
+  "confidence": "medium"
+ },
+ {
+  "rule": "DEF-003",
+  "file": "data_processor.py",
+  "line": 27,
+  "symbol": "index_records",
+  "severity": "low",
+  "confidence": "high"
+ },
+ {
+  "rule": "OPT-001",
+  "file": "report_builder.py",
+  "line": 11,
+  "symbol": "build_csv_report",
+  "severity": "medium",
+  "confidence": "medium"
+ }
+]

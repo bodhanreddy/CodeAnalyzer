@@ -1,0 +1,199 @@
+# Rule-Driven Intelligent Code Analysis & Optimization System (v2.1)
+
+A dependency-aware Python analyzer that combines deterministic AST rules, structured control-flow analysis, intraprocedural taint tracking, maintainability metrics, compact AI context extraction, candidate optimization, behavioral comparison, benchmarking, and machine-readable reporting.
+
+The design deliberately separates **detection** from **AI-assisted reasoning**. Deterministic checks identify explainable patterns; AI escalation is reserved for findings where broader code context may help. Generated changes remain proposals until verified.
+
+## What's improved in v2.1
+
+### 1. More accurate defect rules
+
+- Fixed `DEF-003`: integer literals `0` and `1` are no longer mistaken for the boolean singletons `False` and `True`. `None` comparisons and boolean-literal comparisons are handled separately with clearer recommendations.
+- Expanded mutable-default detection to include list, set, and dictionary comprehensions.
+- `DEF-004` now reports all sequential statements after an unconditional terminator and recognizes simple `if` statements whose two branches both terminate.
+- Added `DEF-008` for broad `except Exception` / `except BaseException` handlers that silently do nothing.
+- Added `SEC-008` for disabled TLS certificate verification in common `requests` / `httpx` calls and `SEC-009` for unsafe `tempfile.mktemp()` usage.
+- Added `SYN-001` so files that fail parsing appear in the report instead of silently disappearing from the analysis results.
+- Findings are de-duplicated by rule, location, symbol, and title.
+- Import usage respects aliases such as `from package import item as local_name`.
+
+### 2. Better maintainability measurements
+
+Each function now has:
+
+- **McCabe cyclomatic complexity**: an estimate of independent decision paths.
+- **Cognitive complexity heuristic**: gives additional weight to nested control flow and compound conditions.
+- **Maximum control-flow nesting depth**.
+- **Source line count**.
+
+Complexity hotspots consider more than a single cyclomatic threshold. The summary and HTML report include average and maximum values, long-function counts, and parse-error counts. Cognitive complexity is a heuristic inspired by understandability-oriented measurement; it is not a formal correctness metric and should not be treated as a universal quality score.
+
+### 3. More useful control-flow graphs
+
+The CFG builder now represents common `if`, loop, `break`, `continue`, `return`, `raise`, `with`, `try`/handlers/`finally`, and `match` structures. Literal boolean loop conditions are pruned conservatively, so a `while True` loop does not get an invented normal-exit edge. The graph still approximates Python's full runtime semantics: dynamic dispatch, generator suspension, exception propagation details, and every edge case of `finally` are not modeled completely.
+
+### 4. Improved taint propagation
+
+Taint analysis is now **statement ordered** and path-insensitive within each function. It supports:
+
+- Function parameters and common input/request/environment sources.
+- Assignments, annotated assignments, augmented assignments, destructuring targets, and tainted loop iterables/targets.
+- Branch joins, loops, `try` handlers, context managers, and `match` cases.
+- Assignment kills: overwriting a tainted local with a known-safe expression removes its taint.
+- SQL query argument checks that do not flag values passed separately as parameterized query parameters.
+- Duplicate sink finding suppression.
+
+The analysis is conservative and intraprocedural. It does not yet implement a full IFDS/IDE solver, object/heap alias analysis, interprocedural value summaries, framework-specific sanitizers, or complete path-sensitive reasoning. A reported taint path is a lead for review, not a proof of exploitability; absence of a finding is not proof of safety.
+
+### 5. Stronger behavioral verification
+
+- Generated test inputs are deterministic and edge-biased (empty/singleton collections, negative/zero/boundary values, empty and Unicode strings, and basic mapping shapes when indicated by parameter names or annotations).
+- Verification compares return values, matching exceptions, and mutations to positional/keyword arguments.
+- Candidate performance is not reported as comparable when behavioral tests fail.
+- Benchmarks use warm-up plus median timings across multiple samples; memory is measured separately with `tracemalloc`.
+- A zero-test verification run cannot be marked verified; neither can a run where every generated/explicit case raises and no normal return path is exercised.
+- When the optimization pipeline receives no explicit test inputs, it now invokes the deterministic generator automatically instead of leaving a deterministic proposal unchecked.
+- Notes explicitly state that generated tests are sampling, not a proof of equivalence.
+
+**Execution safety:** Runtime verification executes the original and proposed Python function code in-process to observe behavior. This is not a sandbox. Only verify trusted code, or run the analyzer in a disposable container/VM with limited filesystem, network, and credential access when analyzing untrusted code. Bytecode profiling no longer executes module-level source code: it compiles the module and inspects nested function code objects directly.
+
+### 6. New reporting capabilities
+
+- Improved self-contained HTML report with maintainability metrics, suggested actions, taint traces, and expandable evidence.
+- SARIF 2.1.0 export for compatible code-scanning and CI tools.
+- `--fail-on` lets a CI job fail when findings meet a chosen severity threshold.
+- Parse errors are represented as explicit findings.
+
+## Architecture
+
+- `analyzer/ast_parser.py`: parses Python files and extracts imports, functions, call sites, def-use names, cyclomatic complexity, cognitive complexity, and nesting depth.
+- `analyzer/cfg_taint.py`: builds structured CFGs and performs statement-ordered intraprocedural taint propagation.
+- `analyzer/rules.py`: tree-walking rules (defects, complexity, loops, exceptions), noqa handling, and the taint/pattern merge.
+- `analyzer/call_rules.py`: one small registered function per call-based rule (`SEC-001`..`SEC-009`, `OPT-004/006/009`).
+- `analyzer/dependency_graph.py` and `analyzer/context_reducer.py`: build call/dependency relationships and produce dependency-aware context slices.
+- `analyzer/ai_reasoner.py`: runs deterministic AST rewrites first and prepares compact context for optional external AI reasoning.
+- `analyzer/bytecode_analyzer.py`: inspects compiled function bytecode without executing module-level code.
+- `analyzer/verifier.py`: performs syntax, behavior, exception, mutation, runtime, and memory checks.
+- `analyzer/patcher.py`: generates diffs and refuses to apply a patch unless verification succeeded.
+- `analyzer/reporter.py`: creates the HTML report.
+- `analyzer/sarif.py`: exports SARIF 2.1.0.
+
+## Quick start
+
+Requires Python 3.9+ and no third-party packages. Run from the project root.
+
+```bash
+python -m analyzer.cli analyze ./your_project      # 1. scan and list the top issues
+python -m analyzer.cli analyze ./your_project --json > report.json   # 2. full report for an AI/tool
+python -m analyzer.cli slice ./your_project my_function --prompt     # 3. minimal context for ONE function
+```
+
+## Commands
+
+Every command has its own `--help` (e.g. `python -m analyzer.cli analyze --help`).
+
+| Command | What it does | Runs your code? |
+|---|---|---|
+| `analyze <path>` | Scans a file or folder, prints a ranked issue list | No |
+| `slice <path> <function>` | Extracts the function plus the code it needs (callees, globals, classes, imports, real call sites) and says what was left out | Only without `--prompt` |
+| `cfg <file> <function>` | Prints a function's control-flow graph as JSON | No |
+| `taint <file>` | Traces untrusted input to dangerous calls | No |
+| `demo` | Runs everything on the bundled `sample_project` | Yes (sample only) |
+
+### `analyze` options
+
+| Option | Meaning |
+|---|---|
+| `--top N` | Show the N highest-ranked issues (default 15, `0` = all) |
+| `--json` | Print the full report as JSON instead of the text summary |
+| `--html FILE` | Also write a browsable HTML report |
+| `--sarif FILE` | Also write SARIF 2.1.0 (GitHub code scanning, CI) |
+| `--min-confidence LEVEL` | Hide findings below `low`/`medium`/`high` confidence (default `medium`); the summary says how many were hidden. `--fail-on` only considers what is shown. HTML/SARIF files always contain everything |
+| `--ignore RULES` | Hide rule IDs everywhere, e.g. `--ignore CMP-001,DEF-008` |
+| `--include-tests` | Also scan `test_*.py` / `*_test.py` (skipped by default) |
+| `--fail-on LEVEL` | Exit 1 if any issue is at least `critical`/`high`/`medium`/`low`/`info` |
+
+Exit codes: `0` success, `1` findings at or above `--fail-on`, `2` nothing to analyze.
+
+### `slice` options and what a slice contains
+
+`--depth N` (call-graph hops, default 2), `--prompt` (print only the AI prompt; nothing is executed), `--task auto|fix|optimize|review` (what the prompt asks the AI to do), `--min-confidence LEVEL` (findings to include, default `medium`), `--json` (machine-readable report). Without `--prompt` the tool also proposes and benchmarks an optimization, which **executes your code** - use trusted code only.
+
+The function can be named `name`, `Class.method`, or `path/file.py::name`. If a name exists in several files the command lists the candidates instead of guessing; if it does not exist it suggests close matches.
+
+A slice contains, in this order: the imports actually used; module-level constants/config the code reads (including ones imported from other project files, inlined); classes it references; the functions it calls (up to `--depth`); the target; and the real call sites that call it today (with their arguments). Decorators and default-value expressions are included. The report also lists what was **left out**: callees beyond `--depth`, library calls, and the count of unrelated functions/files. Token figures are estimates (about 4 characters per token), not model-counted.
+
+`--prompt` output is organised for an AI, in this order: the target; **behavior that must not change** (signature, what it returns and raises, arguments it mutates, module state it writes, I/O/random/time calls - all read from the code); **how it is called today** (real call sites and the argument values seen, or an explicit "unknown input ranges" when there are no callers); **findings grouped by confidence** (probably real / check before acting / weak signals), each with the flagged line and a "verify" hint, and findings in dependencies marked do-not-edit; the code; what was left out; and a response format that makes the AI say which findings it rejected as false positives and how each preserved behavior is kept. Advice about dependencies and low-confidence hints are left out and counted.
+
+## What gets analyzed (and what does not)
+
+- **Only `.py` files.** Files in other languages (`.js`, `.ts`, `.java`, ...) are ignored, and the report lists them under `Not analyzed` / `skipped_files` so a clean result is never mistaken for full coverage. If there are no Python files at all, the command exits with code 2.
+- **Skipped folders:** `.git`, `venv`, `.venv`, `env`, `node_modules`, `build`, `dist`, `site-packages`, `__pycache__`, tool caches, `*.egg-info`.
+- **Test files** are skipped unless you pass `--include-tests`.
+- **Encoding:** UTF-8 (with or without BOM) and `# coding:` declarations are honoured. A file that cannot be decoded or parsed is reported as a `SYN-001` finding; the rest of the scan continues, but that file gets no other checks.
+- **This is pattern-based analysis, not a line-by-line proof of correctness.** Every file is parsed into a syntax tree and each node is tested against a fixed set of rules (see rule IDs in the report). Code that matches no rule produces no finding, so a clean report does not mean the code is bug-free.
+- **Taint tracing** follows untrusted input (`input()`, `request.*`, `sys.argv`, environment variables) through assignments, branches, loops, return values and calls between functions and files, and stops at sanitizers (`int()`, `float()`, `shlex.quote()`, `os.path.basename()`, `secure_filename()`, `ast.literal_eval()` for the sink kinds they protect). Module-level scripts are traced too. It does not model aliasing, dynamic dispatch, callbacks or framework-specific sanitizers.
+- **A function parameter is not treated as untrusted by itself.** It becomes a finding only when a caller passes untrusted data into it (reported as a traced flow with the call chain). A parameter of a function that nothing in the analyzed code calls is reported only as a *possible* flow (`Possible taint flow`, severity low) and only for code-execution, command and SQL sinks; file-path sinks (`open`) are not reported that way.
+
+## Silencing a false positive
+
+- One line: add `# noqa` (all rules) or `# noqa: SEC-001, DEF-006` (listed rules) to the flagged line. For function-level findings (`DEF-006`, `CMP-001`) put it on the `def` line. flake8/ruff codes such as `# noqa: F401` are understood too.
+- Everywhere: `--ignore CMP-001`.
+- JSON findings include a `snippet` (the flagged source line) so a reader or AI does not need to open the file.
+
+## Adding a rule
+
+For a rule about a function call, add a function to `analyzer/call_rules.py`: take a `CallContext`, return a `RuleHit` or `None`, decorate with `@call_rule`, then add one row to `CASES` in `tests/test_call_rules.py` (a snippet that triggers it and one that must not). A test fails if a registered rule has no row. Rules about other syntax (loops, assignments, exception handlers) live as `visit_*` methods in `analyzer/rules.py`.
+
+## Confidence
+
+Every finding has a confidence, separate from severity: **high** (pattern definitely present and almost always worth fixing, or untrusted data traced from a real source), **medium** (definitely present but depends on context, or advisory), **low** (heuristics: parameter-only taint, possible nested-loop cost, complexity hotspots). The grading lives in one table, `analyzer/confidence.py`, and a test fails if a rule has no entry.
+
+## Reading the report
+
+| Prefix | Meaning |
+|---|---|
+| `DEF-` | Defects (unused imports/variables, unreachable code, swallowed exceptions, ...) |
+| `SEC-` / `TAINT-` | Security patterns / untrusted-input flows (merged when they hit the same line). Traced flows are critical; `Possible taint flow` entries are low severity and need a human to decide whether the function really receives outside input |
+| `OPT-` | Performance patterns |
+| `CMP-` | Complexity hotspots (ranked by cognitive complexity) |
+| `SYN-` | File could not be parsed |
+
+`[AI-ESCALATE]` marks findings where wider code context would help a human or AI judge them.
+
+## Benchmark
+
+`python -m benchmarks.run` scores the analyzer against programs whose correct answer is known:
+
+- `benchmarks/detection/bad/` - code with annotated bugs (`# expect: SEC-001`); reports true/false positives and misses per rule.
+- `benchmarks/detection/safe/` - tricky but correct code that must produce **no** findings.
+- `benchmarks/context/` - small projects used to check slices: required code present, unrelated code absent, and the slice must **run on its own and return the same results** as the original function.
+
+`tests/test_benchmark.py` fails the test suite if any of this regresses. When you fix a false positive or add a rule, add the case to the corpus first. The corpus is small and written by the analyzer's author, so a perfect score means "no known regressions", not "accurate on all code"; grow it with real-world cases.
+
+Run the tests with `python -m pytest -q` or `python -m unittest discover -s tests -v`.
+
+## Research basis and how it informs this implementation
+
+The following research informed design choices. The implementation is intentionally a practical lightweight subset, not a reimplementation of these complete techniques.
+
+1. **Abstract interpretation / fixed-point static analysis** — Patrick Cousot and Radhia Cousot, “Abstract Interpretation: A Unified Lattice Model for Static Analysis of Programs by Construction or Approximation of Fixpoints,” POPL 1977. DOI: [10.1145/512950.512973](https://doi.org/10.1145/512950.512973). This motivates explicit abstract program facts and conservative joins. The taint engine now processes statements in order and merges possible facts across branches/loops; it is not a general abstract interpreter.
+2. **Interprocedural dataflow analysis** — Thomas Reps, Susan Horwitz, and Mooly Sagiv, “Precise Interprocedural Dataflow Analysis via Graph Reachability,” POPL 1995. DOI: [10.1145/199448.199462](https://doi.org/10.1145/199448.199462). This establishes a principled graph-reachability approach for classes of finite distributive dataflow problems. It informs the longer-term direction for interprocedural taint; the current implementation remains intraprocedural and does not claim IFDS precision.
+3. **Property-based random testing** — Koen Claessen and John Hughes, “QuickCheck: A Lightweight Tool for Random Testing of Haskell Programs,” ICFP 2000. DOI: [10.1145/357766.351266](https://doi.org/10.1145/357766.351266). This motivates generated inputs for checking program properties. Our generator is much simpler and is not a QuickCheck implementation.
+4. **Directed automated random testing** — Patrice Godefroid, Nils Klarlund, and Koushik Sen, “DART: Directed Automated Random Testing,” PLDI 2005. DOI: [10.1145/1065010.1065036](https://doi.org/10.1145/1065010.1065036). DART combines interface extraction, random test generation, and execution feedback to explore paths. The current analyzer adopts only the interface-aware sampling and dynamic comparison aspects; it does not implement DART's constraint solving or systematic path exploration.
+5. **Cyclomatic complexity** — Thomas J. McCabe, “A Complexity Measure,” IEEE Transactions on Software Engineering, 1976. DOI: [10.1109/TSE.1976.233837](https://doi.org/10.1109/TSE.1976.233837). This underpins the McCabe decision-path metric already extracted by the parser and now included in summary-level maintainability metrics.
+6. **Python-specific interprocedural analysis (preprint)** — Zinan Gu, Haoxiang Yan, and Peisen Yao, “PyFlow: An Inter-procedural Static Analysis Framework for Python,” arXiv:2608.07026 (2026). [arXiv record](https://arxiv.org/abs/2608.07026). This recent preprint discusses Python-specific challenges such as dynamic dispatch, descriptors, exceptions, and interprocedural flow. It reinforces why a lightweight AST implementation should clearly state its scope rather than claim full program coverage.
+
+## Current limitations
+
+- Only Python is supported; no multi-language analysis.
+- Rules are a fixed, hand-written set; absence of findings is not proof of safety.
+- Module-level code is not taint-traced.
+
+- Python's dynamic features (reflection, monkey-patching, dynamic imports, descriptors, metaclasses, and runtime-generated code) limit static resolution.
+- Taint analysis does not perform full interprocedural or heap/alias analysis and has no universal sanitizer model.
+- CFG construction is structured and conservative, not a complete CPython control-flow semantics implementation.
+- Generated inputs do not guarantee edge coverage. Add project-specific tests and invariants for important functions.
+- Runtime verification executes code and is not a security sandbox.
+- Timing results vary by machine, interpreter, workload, and system load. Treat small differences as noise and benchmark representative inputs.
+- AI suggestions can be incorrect. Review diffs and require behavioral tests before applying changes.

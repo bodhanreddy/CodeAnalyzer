@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rule-driven-code-analyzer"
+version = "0.3.1"
+description = "Static Python analysis, taint tracking, context reduction, and behavior-checked optimization."
+requires-python = ">=3.10"
+
+[project.scripts]
+code-analyzer = "analyzer.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["analyzer*"]
+exclude = ["sample_project*", "tests*"]
