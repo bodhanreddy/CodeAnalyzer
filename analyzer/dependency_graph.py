@@ -42,9 +42,27 @@ class DependencyGraph:
         return visited_callees, direct_callers
 
 
+# Methods of built-in containers, strings and files.  ``d.get(k)`` is almost always one of
+# these, so it is not linked to a project method that happens to share the name.
+COMMON_METHODS = frozenset({
+    "get", "items", "keys", "values", "update", "pop", "popitem", "setdefault", "append", "extend",
+    "insert", "remove", "clear", "copy", "add", "discard", "sort", "reverse", "index", "count",
+    "join", "split", "rsplit", "strip", "lstrip", "rstrip", "replace", "format", "startswith",
+    "endswith", "lower", "upper", "encode", "decode", "read", "write", "readline", "readlines",
+    "close", "open", "flush", "seek", "find", "union", "intersection", "difference",
+})
+
+
+def _owner_class(qualname: str, classes) -> str:
+    """The class a function is a method of ('' when it is not one)."""
+    owner = qualname.rsplit(".", 1)[0] if "." in qualname else ""
+    return owner if owner in classes else ""
+
+
 def build_dependency_graph(ast_infos: Dict[str, FileASTInfo]) -> DependencyGraph:
     graph = DependencyGraph()
     module_to_file: Dict[str, str] = {}
+    is_method: Dict[str, bool] = {}
 
     for fpath, info in ast_infos.items():
         module_to_file[info.module_name] = fpath
@@ -56,30 +74,73 @@ def build_dependency_graph(ast_infos: Dict[str, FileASTInfo]) -> DependencyGraph
             graph.symbols[key] = fn_info
             graph.callees[key] = set()
             graph.callers[key] = set()
-            graph.name_index.setdefault(qualname, []).append(key)
-            graph.name_index.setdefault(fn_info.name, []).append(key)
+            is_method[key] = bool(_owner_class(qualname, info.classes))
+            # For a top-level function the qualified and simple names are the same: list it once.
+            for name in dict.fromkeys((qualname, fn_info.name)):
+                graph.name_index.setdefault(name, []).append(key)
 
-    # Resolve inter-file imports
+    # Resolve inter-file imports, and remember what each local name stands for.
+    module_names: Dict[str, Dict[str, str]] = {}  # file -> local name -> file of the module it names
+    imported_funcs: Dict[str, Dict[str, Tuple[str, str]]] = {}  # file -> local name -> (file, original name)
     for fpath, info in ast_infos.items():
+        modules = module_names.setdefault(fpath, {})
+        funcs = imported_funcs.setdefault(fpath, {})
         for imp in info.imports:
             target = module_to_file.get(imp.module) or module_to_file.get(
                 imp.module.split(".")[-1]
             )
             if target and target != fpath:
                 graph.file_imports[fpath].add(target)
+            if not imp.is_from:
+                if target:
+                    modules[(imp.bound_names or [imp.module])[0]] = target
+                continue
+            for name, bound in zip(imp.names, imp.bound_names or imp.names):
+                # ``from pkg import mod`` / ``from . import mod`` bind a module...
+                sub = module_to_file.get(f"{imp.module}.{name}" if imp.module else name) or module_to_file.get(name)
+                if sub and sub != fpath and name not in (ast_infos[target].functions if target else {}):
+                    modules[bound] = sub
+                    graph.file_imports[fpath].add(sub)
+                elif target:  # ...``from mod import func as f`` binds a function
+                    funcs[bound] = (target, name)
 
-    # Resolve function call edges (intra-file first, then imported files, then global unique)
+    # Resolve call edges (same file first, then imported files, then a project-wide unique match).
     for key, fn_info in graph.symbols.items():
         src_file = fn_info.file_path
         imported_files = graph.file_imports.get(src_file, set())
+        src_classes = ast_infos[src_file].classes
+        caller_class = _owner_class(fn_info.qualname, src_classes)
 
         for call_name in fn_info.calls:
-            short_name = call_name.split(".")[-1]
-            candidates = (
-                graph.name_index.get(call_name)
-                or graph.name_index.get(short_name)
-                or []
-            )
+            parts = call_name.split(".")
+            short_name = parts[-1]
+            candidates: List[str] = []
+            if len(parts) == 1:
+                # A bare call reaches a function, never a method.
+                if call_name in imported_funcs.get(src_file, {}):
+                    target_file, original = imported_funcs[src_file][call_name]
+                    candidates = [c for c in graph.name_index.get(original, []) if c.startswith(f"{target_file}::")]
+                else:
+                    named = graph.name_index.get(call_name, [])
+                    candidates = [c for c in named if not is_method[c]]
+                    if not candidates and call_name not in COMMON_METHODS:
+                        # The parser records ``make().total()`` as the bare name ``total``.
+                        candidates = [c for c in named if is_method[c]]
+            elif parts[0] in module_names.get(src_file, {}):
+                # ``lib.func()`` / ``lib.Class.method()`` where ``lib`` is an imported project module.
+                module_file = module_names[src_file][parts[0]]
+                candidates = [f"{module_file}::{'.'.join(parts[1:])}"]
+                candidates = [c for c in candidates if c in graph.symbols]
+            elif call_name in graph.name_index:
+                candidates = graph.name_index[call_name]  # ``Class.method(...)``
+            elif len(parts) == 2 and parts[0] in ("self", "cls"):
+                own = f"{src_file}::{caller_class}.{short_name}" if caller_class else ""
+                candidates = [own] if own in graph.symbols else [
+                    c for c in graph.name_index.get(short_name, []) if is_method[c]]
+            elif short_name not in COMMON_METHODS:
+                # ``obj.method()``: the receiver's type is unknown, so only methods qualify.
+                candidates = [c for c in graph.name_index.get(short_name, []) if is_method[c]]
+            candidates = list(dict.fromkeys(candidates))
             if not candidates:
                 continue
 

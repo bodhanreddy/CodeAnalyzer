@@ -118,6 +118,7 @@ class ImportInfo:
     line: int = 0
     is_from: bool = False
     explicit_reexports: List[str] = field(default_factory=list)  # `import x as x` / `from m import y as y`
+    level: int = 0  # leading dots of a relative import (``from ..a import b`` is 2)
 
 
 @dataclass

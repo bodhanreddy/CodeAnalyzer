@@ -37,12 +37,12 @@ def _compute_complexity_and_depth(func_node: ast.AST) -> Tuple[int, int, int]:
         ast.IfExp,
     )
 
-    def walk(node: ast.AST, depth: int) -> None:
+    def walk(node: ast.AST, depth: int, is_elif: bool = False) -> None:
         nonlocal complexity, cognitive, max_depth
         next_depth = depth
         if isinstance(node, branch_nodes):
             complexity += 1
-            cognitive += 1 + depth
+            cognitive += 1 if is_elif else 1 + depth  # an elif continues a chain; it is not nested deeper
             next_depth = depth + 1
             if next_depth > max_depth:
                 max_depth = next_depth
@@ -66,7 +66,16 @@ def _compute_complexity_and_depth(func_node: ast.AST) -> Tuple[int, int, int]:
                 child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
             ):
                 continue
-            walk(child, next_depth)
+            # ``elif`` is an ``if`` alone in the parent's ``else``; it starts at the parent's
+            # column, whereas ``else:`` + indented ``if`` (real nesting) starts further right.
+            elif_branch = (
+                isinstance(node, ast.If) and isinstance(child, ast.If) and node.orelse == [child]
+                and child.col_offset == node.col_offset
+            )
+            if elif_branch:
+                walk(child, depth, True)
+            else:
+                walk(child, next_depth)
 
     for child in ast.iter_child_nodes(func_node):
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -150,7 +159,35 @@ def _extract_source_segment(lines: List[str], start_line: int, end_line: int) ->
     return "\n".join(lines[start_idx:end_idx])
 
 
+# Everything downstream (rules, taint, CFG, complexity) walks the tree recursively.
+# A tree nested deeper than this (e.g. a 6,000-term ``1 + 1 + ...``) is reported instead.
+MAX_AST_DEPTH = 1000
+
+
+def _tree_depth(tree: ast.AST) -> int:
+    """Nesting depth of ``tree``, computed without recursion."""
+    deepest = 0
+    stack = [(tree, 1)]
+    while stack:
+        node, depth = stack.pop()
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
+    return deepest
+
+
 def parse_file(file_path: str, root_dir: Optional[str] = None) -> Tuple[FileASTInfo, Optional[ast.Module]]:
+    """Parse one file.  A file that cannot be read or analyzed comes back with
+    ``parse_error`` set instead of raising, so one bad file never aborts a scan."""
+    try:
+        return _parse_file(file_path, root_dir)
+    except (OSError, RecursionError, MemoryError, ValueError) as exc:
+        reason = "is nested too deeply to analyze" if isinstance(exc, (RecursionError, MemoryError)) else f"could not be read: {exc}"
+        info = FileASTInfo(file_path=str(Path(file_path)), module_name=Path(file_path).stem, source="", lines_of_code=0)
+        info.parse_error = f"File {reason}"
+        return info, None
+
+
+def _parse_file(file_path: str, root_dir: Optional[str] = None) -> Tuple[FileASTInfo, Optional[ast.Module]]:
     path = Path(file_path)
     try:
         # tokenize.open honours a UTF-8 BOM and PEP 263 "# coding:" cookies.
@@ -184,6 +221,10 @@ def parse_file(file_path: str, root_dir: Optional[str] = None) -> Tuple[FileASTI
     except SyntaxError as exc:
         info.parse_error = f"SyntaxError at line {exc.lineno}: {exc.msg}"
         return info, None
+    depth = _tree_depth(tree)
+    if depth > MAX_AST_DEPTH:
+        info.parse_error = f"File is nested too deeply to analyze (depth {depth}, limit {MAX_AST_DEPTH})"
+        return info, None
 
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -208,6 +249,7 @@ def parse_file(file_path: str, root_dir: Optional[str] = None) -> Tuple[FileASTI
                     bound_names=[a.asname or a.name for a in node.names],
                     line=node.lineno,
                     is_from=True,
+                    level=node.level,
                     explicit_reexports=[a.name for a in node.names if a.asname and a.asname == a.name],
                 )
             )
@@ -231,7 +273,7 @@ def parse_file(file_path: str, root_dir: Optional[str] = None) -> Tuple[FileASTI
                     refs=refs,
                 )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _collect_function_tree(node, str(path), lines, "", info.functions)
+            _collect_function_tree(node, str(path), lines, "", info.functions, info.classes)
         elif isinstance(node, ast.ClassDef):
             _collect_class_tree(node, str(path), lines, "", info.functions, info.classes)
 
@@ -244,14 +286,15 @@ def _collect_function_tree(
     lines: List[str],
     prefix: str,
     functions: Dict[str, FunctionInfo],
+    classes: Dict[str, ClassInfo],
 ) -> None:
     fn_info = _build_function_info(node, file_path, lines, prefix=prefix)
     functions[fn_info.qualname] = fn_info
     for child in node.body:
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _collect_function_tree(child, file_path, lines, f"{fn_info.qualname}.", functions)
+            _collect_function_tree(child, file_path, lines, f"{fn_info.qualname}.", functions, classes)
         elif isinstance(child, ast.ClassDef):
-            _collect_class_tree(child, file_path, lines, f"{fn_info.qualname}.", functions, {})
+            _collect_class_tree(child, file_path, lines, f"{fn_info.qualname}.", functions, classes)
 
 
 def _collect_class_tree(
@@ -272,7 +315,7 @@ def _collect_class_tree(
             methods.append(fn_info.qualname)
             for nested in child.body:
                 if isinstance(nested, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    _collect_function_tree(nested, file_path, lines, f"{fn_info.qualname}.", functions)
+                    _collect_function_tree(nested, file_path, lines, f"{fn_info.qualname}.", functions, classes)
                 elif isinstance(nested, ast.ClassDef):
                     _collect_class_tree(nested, file_path, lines, f"{fn_info.qualname}.", functions, classes)
         elif isinstance(child, ast.ClassDef):
