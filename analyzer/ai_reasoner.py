@@ -7,6 +7,7 @@ from pathlib import Path
 import urllib.request
 from typing import List, Optional
 
+from .comments import carry_over_comments
 from .contract import contract_lines
 from .models import ContextSlice, Issue, OptimizationProposal
 
@@ -383,6 +384,12 @@ def propose_optimization(
             reasons.append("Replaced loop string concatenation (+=) with list accumulation and ''.join()")
 
     if reasons and candidate_code != original_code:
+        candidate_code, lost_comments = carry_over_comments(original_code, candidate_code)
+        if lost_comments:
+            reasons.append(
+                f"{len(lost_comments)} comment(s) from the original are not carried over because their code was "
+                f"rewritten or they could not be placed safely: {'; '.join(lost_comments)}"
+            )
         return OptimizationProposal(
             target_symbol=target_symbol,
             file_path=file_path,

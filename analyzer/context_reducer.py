@@ -16,7 +16,7 @@ import difflib
 import os
 import textwrap
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .confidence import at_least
 from .contract import build_contract
@@ -112,7 +112,7 @@ def _names_in(source: str) -> Set[str]:
     }
 
 
-def _class_skeleton(cls: ClassInfo, omit_methods: Set[str]) -> str:
+def _class_skeleton(cls: ClassInfo, omit_methods: Set[str], qualname: Optional[str] = None) -> str:
     """Class header, class-level attributes and ``__init__``; other methods as stubs."""
     try:
         tree = ast.parse(textwrap.dedent(cls.source))
@@ -125,7 +125,7 @@ def _class_skeleton(cls: ClassInfo, omit_methods: Set[str]) -> str:
     out = lines[: node.body[0].lineno - 1]
     for child in node.body:
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if child.name == "__init__" and f"{cls.name}.__init__" not in omit_methods:
+            if child.name == "__init__" and f"{qualname or cls.name}.__init__" not in omit_methods:
                 out.extend(lines[child.lineno - 1 : (child.end_lineno or child.lineno)])
             else:
                 out.append(f"    def {child.name}({ast.unparse(child.args)}): ...  # body omitted")
@@ -262,9 +262,9 @@ def extract_context_slice(
         if "." in fn.qualname:
             owner = fn.qualname.rsplit(".", 1)[0]
             info = ast_infos.get(fn.file_path)
-            if info and owner in info.classes and "." not in owner and (fn.file_path, owner) not in wanted_classes:
+            if info and owner in info.classes and (fn.file_path, owner) not in wanted_classes:
                 owners[(fn.file_path, owner)] = info.classes[owner]
-                for ref in _names_in(_class_skeleton(info.classes[owner], included_qualnames)):
+                for ref in _names_in(_class_skeleton(info.classes[owner], included_qualnames, owner)):
                     want_name(fn.file_path, ref)
 
     # ---- imports: only names used by something we included
@@ -345,7 +345,7 @@ def extract_context_slice(
     for (fpath, cname), ci in sorted(owners.items()):
         class_chunks.append(
             f"# class {cname} (context for the methods below) from {origin(fpath, ci.start_line)}\n"
-            + _class_skeleton(ci, included_qualnames)
+            + _class_skeleton(ci, included_qualnames, cname)
         )
         included_classes.append(cname)
     if class_chunks:

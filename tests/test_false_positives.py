@@ -121,7 +121,7 @@ class RealWorldReexportTests(unittest.TestCase):
 
     def test_cross_file_reexport_not_flagged_but_real_unused_is(self):
         issues = self._scan({"a.py": "import dep\n", "b.py": "from a import dep\nimport zzz\n"})
-        flagged = [(i.file_path.split("/")[-1], i.line) for i in issues if i.rule_id == "DEF-005"]
+        flagged = [(Path(i.file_path).name, i.line) for i in issues if i.rule_id == "DEF-005"]
         self.assertEqual(flagged, [("b.py", 1), ("b.py", 2)])  # a.py is clean
         self.assertNotIn("a.py", [f for f, _ in flagged])
 

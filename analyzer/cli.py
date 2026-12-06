@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import json
 import sys
+import tokenize
 from pathlib import Path
 from typing import List, Optional
 import argparse
@@ -11,6 +12,7 @@ from .cfg_taint import analyze_taint_in_file, build_cfg
 from .patcher import generate_unified_diff
 from .confidence import at_least
 from .context_reducer import SymbolError
+from .isolation import DEFAULT_TIMEOUT
 from .pipeline import analyze_codebase, slice_and_optimize_symbol
 from .reporter import render_html_report
 from .sarif import write_sarif
@@ -151,6 +153,51 @@ def run_demo() -> int:
     return 0
 
 
+# Exit codes: 0 ok, 1 findings at/above --fail-on (or a name that was not found),
+# 2 input the tool cannot use (missing/unreadable/unparsable file, unwritable report),
+# 3 internal error.
+EXIT_BAD_INPUT = 2
+EXIT_INTERNAL = 3
+
+
+class CliError(Exception):
+    """A problem with the user's input that deserves a one-line message, not a traceback."""
+
+
+def _parse_python_file(path: str) -> ast.Module:
+    try:
+        with tokenize.open(path) as fh:  # honours BOMs and "# coding:" cookies like the scanner does
+            source = fh.read()
+        return ast.parse(source, filename=path)
+    except FileNotFoundError:
+        raise CliError(f"file not found: {path!r}") from None
+    except OSError as exc:
+        raise CliError(f"cannot read {path!r}: {exc.strerror or exc}") from None
+    except SyntaxError as exc:
+        raise CliError(f"cannot parse {path!r}: line {exc.lineno}: {exc.msg}") from None
+    except (UnicodeDecodeError, ValueError, LookupError) as exc:
+        raise CliError(f"cannot read {path!r} as Python source: {exc}") from None
+    except (RecursionError, MemoryError):
+        raise CliError(f"{path!r} is nested too deeply to analyze") from None
+
+
+def _write_report(writer, summary, path: str, kind: str) -> str:
+    try:
+        return writer(summary, path)
+    except OSError as exc:
+        raise CliError(f"cannot write {kind} report to {path!r}: {exc.strerror or exc}") from None
+
+
+def _seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if not 0 < value <= 86400:  # also rejects nan and inf
+        raise argparse.ArgumentTypeError(f"expected a positive number of seconds up to 86400, got {text!r}")
+    return value
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     fmt = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(
@@ -223,20 +270,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Extract one function plus only the code it depends on.",
         description=(
             "Build a minimal context slice for one function: the function, what it calls, and what\n"
-            "calls it, up to --depth hops. Reports how many lines/tokens were saved. Without --prompt\n"
-            "it also proposes and verifies an optimization (this EXECUTES your code; trusted code only)."
+            "calls it, up to --depth hops. Reports how many lines/tokens were saved, and may propose\n"
+            "an optimization. Nothing is executed unless you pass --verify, which runs your code in a\n"
+            "separate process to compare behavior and speed. That is not a sandbox: trusted code only."
         ),
-        epilog="examples:\n  slice ./src build_report --prompt     print the compact AI prompt only (no code is run)\n  slice ./src Cart.total --depth 3      method of a class, wider dependency search",
+        epilog="examples:\n  slice ./src build_report --prompt     print the compact AI prompt only\n  slice ./src build_report --verify     run the code to check the proposed optimization\n  slice ./src Cart.total --depth 3      method of a class, wider dependency search",
     )
     p_slice.add_argument("target", help="Python file or directory containing the function")
     p_slice.add_argument("symbol", help="Function name, or Class.method")
     p_slice.add_argument("--depth", type=int, default=2, metavar="N", help="How many call-graph hops to include (default: 2)")
-    p_slice.add_argument("--prompt", action="store_true", help="Print only the compact AI prompt; does not execute any code")
+    p_slice.add_argument("--prompt", action="store_true", help="Print only the compact AI prompt")
     p_slice.add_argument("--task", choices=["auto", "fix", "optimize", "review"], default="auto",
                          help="What the AI prompt asks for: fix real defects, optimize, or review only (default: auto)")
     p_slice.add_argument("--min-confidence", choices=["low", "medium", "high"], default="medium", metavar="LEVEL",
                          help="Lowest-confidence findings to include in the slice and prompt (default: medium)")
     p_slice.add_argument("--json", action="store_true", help="Print the slice report as JSON (includes included/excluded lists)")
+    p_slice.add_argument("--verify", action="store_true",
+                         help="EXECUTE the target and its dependencies to verify the proposed optimization (trusted code only)")
+    p_slice.add_argument("--timeout", type=_seconds, default=DEFAULT_TIMEOUT, metavar="SECONDS",
+                         help=f"Stop verification after this long (default: {DEFAULT_TIMEOUT:g})")
 
     p_cfg = sub.add_parser("cfg", formatter_class=fmt, help="Print the control-flow graph of one function (JSON).",
                            description="Print the control-flow graph of one function as JSON, including unreachable lines.")
@@ -250,7 +302,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("demo", help="Run an end-to-end demo on the bundled sample_project.")
 
     args = parser.parse_args(argv)
+    try:
+        return _dispatch(args, parser)
+    except CliError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    except Exception as exc:  # a bug or an unforeseen input; never a raw traceback, never the --fail-on code
+        print(f"error: internal error, {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_INTERNAL
 
+
+def _dispatch(args, parser) -> int:
     if args.command == "demo":
         return run_demo()
 
@@ -261,10 +323,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             ignore_rules=args.ignore.split(",") if args.ignore else None,
         )
         if args.html:
-            out = render_html_report(summary, args.html)
+            out = _write_report(render_html_report, summary, args.html, "HTML")
             print(f"HTML report written to: {out}")
         if args.sarif:
-            out = write_sarif(summary, args.sarif)
+            out = _write_report(write_sarif, summary, args.sarif, "SARIF")
             print(f"SARIF report written to: {out}")
         data = summary.to_dict()
         data = apply_confidence_filter(data, args.min_confidence)
@@ -285,11 +347,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "slice":
+        if args.verify and (args.prompt or args.json):
+            parser.error("--verify cannot be combined with --prompt or --json, which do not report verification")
         summary = analyze_codebase(args.target, exclude_tests=True)
         try:
             ctx_slice, prompt, proposal, verification = slice_and_optimize_symbol(
                 summary, args.symbol, max_depth=args.depth,
-                run_verification=not args.prompt,
+                run_verification=args.verify, verify_timeout=args.timeout,
                 min_confidence=args.min_confidence, task=args.task,
             )
         except SymbolError as exc:
@@ -312,10 +376,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"\nVerification: {'PASSED' if verification.verified else 'NOT VERIFIED'}")
                 for note in verification.notes:
                     print(f"  - {note}")
+            elif proposal:
+                print("\nVerification: NOT RUN. Nothing was executed; pass --verify to run your code "
+                      "and compare behavior (trusted code only).")
         return 0
 
     if args.command == "cfg":
-        tree = ast.parse(Path(args.file).read_text(encoding="utf-8"))
+        tree = _parse_python_file(args.file)
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == args.function:
                 cfg = build_cfg(node, args.function)
@@ -325,7 +392,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     if args.command == "taint":
-        tree = ast.parse(Path(args.file).read_text(encoding="utf-8"))
+        tree = _parse_python_file(args.file)
         findings = analyze_taint_in_file(args.file, tree)
         for f in findings:
             print(f"[{f.rule_id}] {f.sink_type} in {f.function}:{f.line} -> {' -> '.join(f.trace)}")

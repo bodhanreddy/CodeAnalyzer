@@ -55,7 +55,7 @@ The analysis is conservative and intraprocedural. It does not yet implement a fu
 - When the optimization pipeline receives no explicit test inputs, it now invokes the deterministic generator automatically instead of leaving a deterministic proposal unchecked.
 - Notes explicitly state that generated tests are sampling, not a proof of equivalence.
 
-**Execution safety:** Runtime verification executes the original and proposed Python function code in-process to observe behavior. This is not a sandbox. Only verify trusted code, or run the analyzer in a disposable container/VM with limited filesystem, network, and credential access when analyzing untrusted code. Bytecode profiling no longer executes module-level source code: it compiles the module and inspects nested function code objects directly.
+**Execution safety:** Runtime verification executes the original and proposed Python function code, and the functions it depends on, to observe behavior. On the command line this happens only with `slice --verify` (and `demo`, on the bundled sample). It runs in a separate process that is stopped after `--timeout` seconds, with its output discarded; on Windows, processes started by the analyzed code are not stopped with it. This is not a sandbox: the code has your file, network, and credential access. Only verify trusted code, or run the analyzer in a disposable container/VM with limited filesystem, network, and credential access when analyzing untrusted code. Bytecode profiling no longer executes module-level source code: it compiles the module and inspects nested function code objects directly.
 
 ### 6. New reporting capabilities
 
@@ -95,7 +95,7 @@ Every command has its own `--help` (e.g. `python -m analyzer.cli analyze --help`
 | Command | What it does | Runs your code? |
 |---|---|---|
 | `analyze <path>` | Scans a file or folder, prints a ranked issue list | No |
-| `slice <path> <function>` | Extracts the function plus the code it needs (callees, globals, classes, imports, real call sites) and says what was left out | Only without `--prompt` |
+| `slice <path> <function>` | Extracts the function plus the code it needs (callees, globals, classes, imports, real call sites) and says what was left out | Only with `--verify` |
 | `cfg <file> <function>` | Prints a function's control-flow graph as JSON | No |
 | `taint <file>` | Traces untrusted input to dangerous calls | No |
 | `demo` | Runs everything on the bundled `sample_project` | Yes (sample only) |
@@ -113,11 +113,13 @@ Every command has its own `--help` (e.g. `python -m analyzer.cli analyze --help`
 | `--include-tests` | Also scan `test_*.py` / `*_test.py` (skipped by default) |
 | `--fail-on LEVEL` | Exit 1 if any issue is at least `critical`/`high`/`medium`/`low`/`info` |
 
-Exit codes: `0` success, `1` findings at or above `--fail-on`, `2` nothing to analyze.
+Exit codes (all commands): `0` success; `1` findings at or above `--fail-on`, or the requested function was not found; `2` input the tool cannot use (nothing to analyze, a missing/unreadable/unparsable file, a report that cannot be written); `3` internal error. A file that cannot be read or is nested too deeply to analyze is skipped and reported as a `SYN-001` finding instead of stopping the scan.
 
 ### `slice` options and what a slice contains
 
-`--depth N` (call-graph hops, default 2), `--prompt` (print only the AI prompt; nothing is executed), `--task auto|fix|optimize|review` (what the prompt asks the AI to do), `--min-confidence LEVEL` (findings to include, default `medium`), `--json` (machine-readable report). Without `--prompt` the tool also proposes and benchmarks an optimization, which **executes your code** - use trusted code only.
+`--depth N` (call-graph hops, default 2), `--prompt` (print only the AI prompt), `--task auto|fix|optimize|review` (what the prompt asks the AI to do), `--min-confidence LEVEL` (findings to include, default `medium`), `--json` (machine-readable report), `--verify` (check the proposed optimization by running it), `--timeout SECONDS` (limit for `--verify`, default 60). The default report may include a proposed optimization, but **nothing is executed unless you pass `--verify`** - use it on trusted code only. `--verify` cannot be combined with `--prompt` or `--json`.
+
+Python API: `slice_and_optimize_symbol(...)` still verifies by default; pass `run_verification=False` to execute nothing. `verify_optimization(...)` always executes the code it is given; its `extra_globals` argument was replaced by `dependency_sources` (a list of source strings).
 
 The function can be named `name`, `Class.method`, or `path/file.py::name`. If a name exists in several files the command lists the candidates instead of guessing; if it does not exist it suggests close matches.
 
@@ -195,5 +197,9 @@ The following research informed design choices. The implementation is intentiona
 - CFG construction is structured and conservative, not a complete CPython control-flow semantics implementation.
 - Generated inputs do not guarantee edge coverage. Add project-specific tests and invariants for important functions.
 - Runtime verification executes code and is not a security sandbox.
+- Import aliases (`import os as o`, `from os import system as s`) are resolved by name, from imports anywhere in the file; the resolver does not model scopes or reassignment.
+- Call-graph edges for `obj.method()` with an unknown receiver type link to a project method of that name when it is the only candidate, except for names of built-in container/string/file methods (`get`, `append`, `join`, ...). Both a missing edge and a wrong one are possible.
+- Verification loads the imports and module-level constants the function reads. Methods are checked against a blank stand-in for `self`, so behavior that depends on instance state shows up as not verified.
+- An automatic rewrite re-prints the function, so formatting changes. Comments are put back where their line survived unchanged; the rest are listed in the proposal's rationale.
 - Timing results vary by machine, interpreter, workload, and system load. Treat small differences as noise and benchmark representative inputs.
 - AI suggestions can be incorrect. Review diffs and require behavioral tests before applying changes.

@@ -3,11 +3,12 @@ from __future__ import annotations
 import ast
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from .confidence import assign_confidence
 from .call_rules import CALL_RULES, CallContext
 from .cfg_taint import build_cfg  # noqa: F401
+from .names import import_aliases, resolve_name
 from .taint import analyze_taint_in_file, analyze_taint_project
 from .models import (
     HOTSPOT_COGNITIVE,
@@ -64,6 +65,7 @@ class _RuleVisitor(ast.NodeVisitor):
         self._loop_depth: int = 0
         self._string_vars: Set[str] = set()
         self._source_lines: List[str] = _read_source_lines(file_path)
+        self._aliases: Dict[str, str] = {}
 
     def _add(
         self,
@@ -411,7 +413,9 @@ class _RuleVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        ctx = CallContext(node=node, name=_get_call_name(node.func) or "", loop_depth=self._loop_depth)
+        # Rules see what was imported, not what it was renamed to (``import os as o``).
+        name = resolve_name(_get_call_name(node.func) or "", self._aliases)
+        ctx = CallContext(node=node, name=name, loop_depth=self._loop_depth)
         for rule in CALL_RULES:  # registered in call_rules.py
             hit = rule(ctx)
             if hit is not None:
@@ -466,6 +470,7 @@ def run_rules_on_file(
     reexported: Optional[Set[str]] = None,
 ) -> List[Issue]:
     visitor = _RuleVisitor(file_info.file_path, file_info)
+    visitor._aliases = import_aliases(tree)
     visitor.visit(tree)
 
     # CFG-derived reachability catches constant-dead branches and statements
@@ -626,26 +631,66 @@ def _merge_taint_into_pattern_findings(issues: List[Issue]) -> List[Issue]:
     return merged
 
 
+def _strip_init(module: str) -> str:
+    return module[: -len(".__init__")] if module.endswith(".__init__") else ("" if module == "__init__" else module)
+
+
+def _absolute_module(importer: str, imp) -> str:
+    """The dotted module a ``from ... import`` statement names, resolving relative dots."""
+    if not imp.level:
+        return imp.module
+    package = importer.split(".")[:-1]  # ``pkg.a`` lives in package ``pkg``; so does ``pkg.__init__``
+    package = package[: len(package) - (imp.level - 1)] if imp.level > 1 else package
+    return ".".join(package + ([imp.module] if imp.module else []))
+
+
+def _same_module(file_module: str, imported: str) -> bool:
+    """Is ``imported`` this file?  Compares module paths; either may lack leading packages
+    (scanning ``src/pkg`` gives ``a.utils`` while code imports ``pkg.a.utils``)."""
+    return (file_module == imported or file_module.endswith("." + imported)
+            or imported.endswith("." + file_module))
+
+
 def run_deterministic_rules(
     ast_infos: Dict[str, FileASTInfo], trees: Dict[str, ast.Module]
 ) -> List[Issue]:
     all_issues: List[Issue] = []
     # Taint is analyzed across all files together so it can follow calls between them.
     taint_by_file: Dict[str, List] = {}
-    for tf in analyze_taint_project(trees, {f: i.module_name for f, i in ast_infos.items()}):
+    module_names = {f: i.module_name for f, i in ast_infos.items()}
+    try:
+        taint_findings = analyze_taint_project(trees, module_names)
+    except RecursionError:  # find the file responsible rather than losing every file's results
+        taint_findings = []
+        for fpath, tree in trees.items():
+            try:
+                taint_findings += analyze_taint_project({fpath: tree}, {fpath: module_names[fpath]})
+            except RecursionError:
+                ast_infos[fpath].parse_error = "File is nested too deeply to analyze"
+    for tf in taint_findings:
         taint_by_file.setdefault(tf.file_path, []).append(tf)
-    # (module stem, name) pairs imported anywhere: lets DEF-005 see cross-file re-exports.
-    imported_from: Dict[str, Set[str]] = {}
-    for fpath, info in ast_infos.items():
+    # Names imported from each module, anywhere: lets DEF-005 see cross-file re-exports.
+    imported_from: Dict[str, List[Tuple[str, Set[str]]]] = {}  # last segment -> [(module, names)]
+    for info in ast_infos.values():
         for imp in info.imports:
-            if imp.is_from and imp.module:
-                imported_from.setdefault(imp.module.split(".")[-1], set()).update(imp.names)
+            if imp.is_from:
+                module = _absolute_module(info.module_name, imp)
+                if module:
+                    imported_from.setdefault(module.split(".")[-1], []).append((module, set(imp.names)))
     for fpath, info in ast_infos.items():
         tree = trees.get(fpath)
         if tree is None:
             continue
-        stem = Path(fpath).stem
-        all_issues.extend(run_rules_on_file(
-            info, tree, taint_by_file.get(fpath, []), reexported=imported_from.get(stem, set())))
+        if info.parse_error:  # set above when taint analysis could not handle the file
+            continue
+        this_module = _strip_init(info.module_name)
+        reexported: Set[str] = set()
+        for module, names in imported_from.get(this_module.split(".")[-1], []):
+            if _same_module(this_module, module):
+                reexported |= names
+        try:
+            all_issues.extend(run_rules_on_file(info, tree, taint_by_file.get(fpath, []), reexported=reexported))
+        except RecursionError:
+            info.parse_error = "File is nested too deeply to analyze"
     all_issues.sort(key=lambda i: (i.file_path, i.line, i.rule_id))
     return all_issues

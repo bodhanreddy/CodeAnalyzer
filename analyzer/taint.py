@@ -30,6 +30,8 @@ import ast
 from dataclasses import dataclass, field, replace
 from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
+from .names import import_aliases, name_variants
+
 # ------------------------------------------------------------------- knowledge
 
 TAINT_SOURCES = {
@@ -72,7 +74,7 @@ SANITIZERS: Dict[str, FrozenSet[str]] = {
 # A parameter of a function nobody calls is only a *possible* source; report that
 # for these sink kinds only (file helpers taking a path are far too common).
 POTENTIAL_RULES = frozenset({"TAINT-001", "TAINT-002", "TAINT-003"})
-MAX_ROUNDS = 4
+MIN_ROUNDS = 8  # a call chain needs one round per link; the real limit is the function count
 MAX_TRACE = 12
 
 # ------------------------------------------------------------------ data model
@@ -238,6 +240,7 @@ class _Project:
             module_to_file[mod] = fpath
             module_to_file.setdefault(mod.split(".")[-1], fpath)
         self.imports: Dict[str, Set[str]] = {f: set() for f in trees}
+        self.aliases: Dict[str, Dict[str, str]] = {f: import_aliases(t) for f, t in trees.items()}
         for fpath, tree in trees.items():
             for stmt in tree.body:
                 mods = [a.name for a in stmt.names] if isinstance(stmt, ast.Import) else (
@@ -291,12 +294,19 @@ class _Analyzer:
         self.callees: Set[str] = set()
         self._ret: Taint = {}
         self._seen: Set[Tuple[str, int, str]] = set()
+        self.aliases = project.aliases.get(file_path, {})
+
+    def _known(self, table, name: str):
+        """Look ``name`` up in a table of known names, as written and as imported."""
+        return next((n for n in name_variants(name, self.aliases) if n in table), None)
 
     # ---- expressions
     def expr(self, node: Optional[ast.AST], state: State) -> Taint:
         if node is None:
             return {}
         if isinstance(node, ast.Name):
+            if node.id not in state and self._known(SOURCE_ATTRIBUTES, node.id):  # ``from sys import argv``
+                return self._source(ast.Attribute(value=node, attr="", ctx=ast.Load()), node.id) or {}
             return dict(state.get(node.id, {}))
         if isinstance(node, ast.Constant):
             return {}
@@ -310,14 +320,16 @@ class _Analyzer:
             out = _join(out, self.expr(child, state))
         return out
 
-    def _source(self, node: ast.AST) -> Optional[Taint]:
+    def _source(self, node: ast.AST, forced_name: Optional[str] = None) -> Optional[Taint]:
         name = None
-        if isinstance(node, ast.Attribute):
+        if forced_name is not None:
+            name, ok = forced_name, True
+        elif isinstance(node, ast.Attribute):
             name = _call_name(node)
-            ok = name in SOURCE_ATTRIBUTES
+            ok = bool(name) and self._known(SOURCE_ATTRIBUTES, name) is not None
         elif isinstance(node, ast.Subscript):
             name = _call_name(node.value)
-            ok = name in SOURCE_SUBSCRIPTS
+            ok = bool(name) and self._known(SOURCE_SUBSCRIPTS, name) is not None
         else:
             return None
         if not ok:
@@ -338,11 +350,12 @@ class _Analyzer:
 
         self._check_sink(node, name, arg_taints)
 
-        if name in TAINT_SOURCES:
+        if self._known(TAINT_SOURCES, name):
             flow = Flow("source", f"{name}@{node.lineno}", (f"source:{name}@line {node.lineno}",))
             return {(flow.kind, flow.origin): flow}
-        if name in SANITIZERS:
-            rules = SANITIZERS[name]
+        sanitizer = self._known(SANITIZERS, name)
+        if sanitizer:
+            rules = SANITIZERS[sanitizer]
             return {k: f.sanitized(rules) for k, f in everything.items()}
 
         callee = self.project.resolve(node, self.file_path, self.qualname)
@@ -396,7 +409,9 @@ class _Analyzer:
 
     # ---- sinks
     def _check_sink(self, node: ast.Call, name: str, arg_taints: List[Taint]) -> None:
-        sink = TAINT_SINKS.get(name)
+        known = self._known(TAINT_SINKS, name)
+        sink = TAINT_SINKS[known] if known else None
+        name = known or name_variants(name, self.aliases)[-1]  # the imported name, for the shell and SQL checks
         if name.endswith((".execute", ".executemany")) and node.args:
             sink = SQL_SINK
             candidates = [arg_taints[0]]  # parameterized queries keep data out of the SQL text
@@ -576,7 +591,9 @@ def analyze_taint_project(
     findings: Dict[Tuple[str, int, str, str], TaintFinding] = {}
     callers: Dict[str, Set[str]] = {}
 
-    for _ in range(MAX_ROUNDS):
+    # Each round moves facts one call further, in whatever order functions are listed,
+    # so allow as many rounds as there are functions (stops early once nothing changes).
+    for _ in range(max(MIN_ROUNDS, len(project.funcs) + 2)):
         changed = False
         findings, callers = {}, {}
         for key, func in project.funcs.items():

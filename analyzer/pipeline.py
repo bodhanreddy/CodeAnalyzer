@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import textwrap
 
 from pathlib import Path
@@ -12,6 +13,7 @@ from .ast_parser import count_skipped_files, parse_codebase
 from .context_reducer import extract_context_slice
 from .dependency_graph import DependencyGraph, build_dependency_graph
 from .confidence import assign_confidence
+from .isolation import DEFAULT_TIMEOUT
 from .models import HOTSPOT_COGNITIVE, HOTSPOT_CYCLOMATIC, HOTSPOT_LINES, HOTSPOT_NESTING, Category, ContextSlice, FileASTInfo, Issue, OptimizationProposal, Severity, VerificationResult
 from .rules import run_deterministic_rules
 from .verifier import verify_optimization
@@ -92,13 +94,13 @@ def analyze_codebase(
             issues.append(
                 Issue(
                     rule_id="SYN-001",
-                    title="Python syntax error",
+                    title="Python syntax error" if info.parse_error.startswith("SyntaxError") else "File could not be analyzed",
                     description=info.parse_error,
                     category=Category.DEFECT,
                     severity=Severity.HIGH,
                     file_path=info.file_path,
                     line=line,
-                    suggestion="Fix the syntax error before relying on static-analysis results for this file.",
+                    suggestion="Fix the problem before relying on static-analysis results for this file; it was skipped.",
                 )
             )
     # Avoid duplicate reports produced by overlapping visitors/rules.
@@ -130,6 +132,55 @@ def analyze_codebase(
     )
 
 
+def _module_context(summary: "AnalysisSummary", functions: List[Any]) -> List[str]:
+    """Statements the functions need from their modules: imports, then constants they read.
+
+    Imports of the project's own modules are left out (their functions are loaded
+    from source instead), as are relative and ``__future__`` imports.
+    """
+    infos = summary.ast_infos
+    project = {m for info in infos.values()
+               for m in (info.module_name, info.module_name.split(".")[0], info.module_name.split(".")[-1])}
+    imports: List[str] = []
+    constants: List[Tuple[str, int, str]] = []
+    for path in dict.fromkeys(fn.file_path for fn in functions):
+        info = infos[path]
+        try:
+            tree = ast.parse(info.source)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        top = [n for stmt in tree.body for n in ([stmt] + (stmt.body if isinstance(stmt, ast.Try) else []))]
+        for node in top:
+            if isinstance(node, ast.Import):
+                if not any(a.name.split(".")[0] in project for a in node.names):
+                    imports.append(ast.unparse(node))
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and node.module != "__future__" and (node.module or "").split(".")[0] not in project:
+                    imports.append(ast.unparse(node))
+        wanted = set().union(*(fn.used_vars for fn in functions if fn.file_path == path))
+        constants += [(path, g.line, g.source) for name, g in info.global_defs.items() if name in wanted]
+    constants = sorted(set(constants))
+    return imports + [source for _, _, source in constants]
+
+
+def _verification_dependencies(
+    summary: "AnalysisSummary", target_key: str, max_depth: int
+) -> Tuple[List[str], List[str]]:
+    """Sources to load before verifying, plus any dependency names defined twice.
+
+    Functions are selected by file and qualified name through the call graph, so an
+    unrelated function that merely has the same name is never executed.  They load
+    deepest first: the closest definition wins.
+    """
+    graph = summary.dependency_graph
+    callee_keys, _ = graph.get_transitive_dependencies(target_key, max_depth=max_depth)
+    functions = [graph.symbols[k] for k in (target_key, *callee_keys)]
+    # Indented sources (methods, nested functions) define no module-level name.
+    names = [fn.name for fn in functions if not fn.source[:1].isspace()]
+    shared = sorted({n for n in names if names.count(n) > 1})
+    return _module_context(summary, functions) + [fn.source for fn in reversed(functions[1:])], shared
+
+
 def slice_and_optimize_symbol(
     summary: AnalysisSummary,
     target_symbol: str,
@@ -140,6 +191,7 @@ def slice_and_optimize_symbol(
     run_verification: bool = True,
     min_confidence: str = "medium",
     task: str = "auto",
+    verify_timeout: float = DEFAULT_TIMEOUT,
 ) -> Tuple[ContextSlice, str, Optional[OptimizationProposal], Optional[VerificationResult]]:
     ctx_slice = extract_context_slice(
         target_symbol=target_symbol,
@@ -151,20 +203,9 @@ def slice_and_optimize_symbol(
     )
     ai_prompt = build_compact_ai_prompt(ctx_slice, task=task)
 
-    # Locate original function source and build dependency namespace for isolated verification
-    target_fn = None
-    dep_globals: Dict[str, Any] = {}
-    for _, fn in summary.dependency_graph.symbols.items():
-        if fn.qualname == ctx_slice.target_symbol and fn.file_path == ctx_slice.target_file:
-            target_fn = fn
-        elif run_verification and fn.qualname in ctx_slice.included_symbols:
-            try:
-                exec(compile(fn.source, "<dep>", "exec"), dep_globals)
-            except Exception:
-                # Missing/unloadable dependencies are surfaced by the verifier
-                # as an inconclusive result; analysis and prompt generation can
-                # still complete without executing the dependency source.
-                pass
+    graph = summary.dependency_graph
+    target_key = f"{ctx_slice.target_file}::{ctx_slice.target_symbol}"
+    target_fn = graph.symbols.get(target_key)
 
     proposal: Optional[OptimizationProposal] = None
     verification: Optional[VerificationResult] = None
@@ -179,7 +220,8 @@ def slice_and_optimize_symbol(
             context_slice=ctx_slice,
             use_external_ai=use_external_ai,
         )
-        if proposal is not None:
+        if proposal is not None and run_verification:  # verification executes project code
+            sources, shared_names = _verification_dependencies(summary, target_key, max_depth)
             # When callers omit explicit tests, use deterministic edge-biased
             # generators rather than leaving the proposal unverified.
             verification = verify_optimization(
@@ -188,7 +230,14 @@ def slice_and_optimize_symbol(
                 proposed_code=proposal.proposed_code,
                 test_inputs=test_inputs,
                 iterations=iterations,
-                extra_globals=dep_globals,
+                dependency_sources=sources,
+                timeout=verify_timeout,
             )
+            if shared_names:
+                verification.notes.append(
+                    f"Some dependencies share a name ({', '.join(shared_names)}); they were loaded into one "
+                    "namespace where the definition closest to the target wins, so deeper callers may not "
+                    "behave as they do in your project."
+                )
 
     return ctx_slice, ai_prompt, proposal, verification

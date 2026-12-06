@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — Execution safety and robustness
+
+- **Behavior change:** `slice` no longer executes anything unless you pass `--verify`. Previously every mode, including `--prompt`, could run project code.
+- Verification runs in a separate process with a time limit (`--timeout`, default 60s). Hangs, `sys.exit`, crashes and printed output in analyzed code no longer affect the analyzer. This is not a security sandbox.
+- Only dependencies reached through the call graph (matched by file and qualified name) are loaded; a same-named function in an unrelated file is no longer executed.
+- Import aliases no longer hide dangerous calls: `import os as o; o.system(x)`, `from os import system as s`, `from hashlib import md5`, aliased sources (`from sys import argv`) and sanitizers (`from shlex import quote as q`) are resolved for both the SEC-* rules and taint analysis.
+- Taint analysis iterates until nothing changes (was capped at 4 rounds), so flows through long call chains are no longer missed depending on definition order.
+- Call graph: a top-level function is listed once (the "unique match" fallback worked only by accident before); calls like `d.get(k)` no longer link to an unrelated `S.get`; a bare call no longer links to a method; `lib.func()` and `from m import f as g` resolve through the import.
+- A broken symlink, unreadable file, or very deeply nested expression no longer aborts a scan: the file is skipped and reported (`SYN-001`, titled "File could not be analyzed"). Internal errors exit with code 3 instead of looking like `--fail-on` (1).
+- Verifier: results must match in type (`1` vs `1.0` vs `True`, also inside lists and dicts; `NaN` matches `NaN`); the function's module imports and constants are loaded; methods get a stand-in `self`; a name/import error shared by both versions is reported as inconclusive instead of "same behavior".
+- Parser and slicer: an `elif` no longer counts as deeper nesting; DEF-005 re-exports are matched by module path, not file name; methods of nested classes and classes defined inside functions are included in slices.
+- Automatic rewrites keep comments whose line survives and list the ones that cannot be carried over.
+- `cfg`, `taint`, and `--html`/`--sarif` report a missing, unreadable, unparsable or unwritable file as `error: ...` (exit 2) instead of a traceback.
+- Test fix: `test_cross_file_reexport_not_flagged_but_real_unused_is` split paths on `/` and failed on Windows.
+- **API change:** `verify_optimization(extra_globals=...)` is now `dependency_sources=[...]`; both it and `slice_and_optimize_symbol` accept a time limit.
+
 ## 0.3.1 — False-positive reduction
 
 - DEF-005 no longer flags explicit re-exports (`import x as x`), anything in `__init__.py`, or names other project files import from the module.
