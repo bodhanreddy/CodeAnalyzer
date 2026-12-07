@@ -4,6 +4,8 @@
 
 - **Call-site model (Phase 1):** `DependencyGraph.call_sites` records every call expression (`analyzer/call_sites.py`) with arguments bound to the callee's formal parameters, whether the result is assigned/returned, and a `resolved` / `possible` / `unresolved` status. `call_sites_from(key)` and `call_sites_to(key)` query it. The existing `callees`/`callers` sets are unchanged.
 
+- **Program dependence graph (Phase 2):** `analyzer/program_dependence_graph.py` builds a statement-level PDG for one function: a statement CFG, reaching-definition data dependences, and control dependences from postdominators. `backward_slice` / `forward_slice` answer "what can influence this line?" and "what does it influence?". New CLI command `pdg FILE FUNCTION --line N [--var V] [--forward] [--json]`. Intra-procedural only; no alias analysis (subscript/attribute stores and mutating method calls are weak definitions). Nothing in existing analysis or retrieval changes yet.
+
 - **Behavior change:** `slice` no longer executes anything unless you pass `--verify`. Previously every mode, including `--prompt`, could run project code.
 - Verification runs in a separate process with a time limit (`--timeout`, default 60s). Hangs, `sys.exit`, crashes and printed output in analyzed code no longer affect the analyzer. This is not a security sandbox.
 - Only dependencies reached through the call graph (matched by file and qualified name) are loaded; a same-named function in an unrelated file is no longer executed.

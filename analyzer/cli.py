@@ -10,6 +10,7 @@ import argparse
 
 from .cfg_taint import analyze_taint_in_file, build_cfg
 from .patcher import generate_unified_diff
+from .program_dependence_graph import build_pdg
 from .confidence import at_least
 from .context_reducer import SymbolError
 from .isolation import DEFAULT_TIMEOUT
@@ -299,6 +300,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                              description="Run taint analysis on one file. Only function bodies are traced; each finding shows the source -> sink path.")
     p_taint.add_argument("file", help="Path to a Python file")
 
+    p_pdg = sub.add_parser(
+        "pdg", formatter_class=fmt, help="Slice one function at statement level (what influences this line?).",
+        description=("Build the statement-level program dependence graph of one function and print a slice.\n"
+                     "Backward (default): statements that may influence --line. Forward: statements --line may influence.\n"
+                     "Approximate: no alias analysis; see analyzer/program_dependence_graph.py."),
+    )
+    p_pdg.add_argument("file", help="Path to a Python file")
+    p_pdg.add_argument("function", help="Function name")
+    p_pdg.add_argument("--line", type=int, required=True, help="File line of the statement to slice from")
+    p_pdg.add_argument("--var", help="Only follow data dependences on this variable at that statement")
+    p_pdg.add_argument("--forward", action="store_true", help="Slice forward instead of backward")
+    p_pdg.add_argument("--json", action="store_true", help="Print the whole graph as JSON instead of a slice")
+
     sub.add_parser("demo", help="Run an end-to-end demo on the bundled sample_project.")
 
     args = parser.parse_args(argv)
@@ -390,6 +404,36 @@ def _dispatch(args, parser) -> int:
                 return 0
         print(f"Function '{args.function}' not found.", file=sys.stderr)
         return 1
+
+    if args.command == "pdg":
+        tree = _parse_python_file(args.file)
+        fn = next((n for n in ast.walk(tree)
+                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == args.function), None)
+        if fn is None:
+            print(f"Function '{args.function}' not found.", file=sys.stderr)
+            return 1
+        pdg = build_pdg(fn, args.function)
+        if args.json:
+            print(json.dumps(pdg.to_dict(), indent=2))
+            return 0
+        node = pdg.node_at_line(args.line)
+        if node is None:
+            print(f"error: line {args.line} is not a statement of '{args.function}'", file=sys.stderr)
+            return 1
+        if args.forward:
+            chosen = pdg.forward_slice([node.id])
+        else:
+            chosen = pdg.backward_slice([node.id], {args.var} if args.var else None)
+        with tokenize.open(args.file) as fh:
+            source = fh.read().splitlines()
+        print(f"Slice of {args.function} {'forward from' if args.forward else 'backward from'} line {node.line} "
+              f"({node.text}); {len(chosen & {n for n in pdg.nodes if n > 1})} statements")
+        for line in pdg.lines_of(chosen):
+            print(f"{line:5}  {source[line - 1]}")
+        if not args.forward:
+            params = sorted(pdg.parameters_reached(chosen))
+            print(f"Parameters reached: {', '.join(params) or '-'}")
+        return 0
 
     if args.command == "taint":
         tree = _parse_python_file(args.file)
