@@ -2,6 +2,8 @@
 
 ## Unreleased — Execution safety and robustness
 
+- **Call-site model (Phase 1):** `DependencyGraph.call_sites` records every call expression (`analyzer/call_sites.py`) with arguments bound to the callee's formal parameters, whether the result is assigned/returned, and a `resolved` / `possible` / `unresolved` status. `call_sites_from(key)` and `call_sites_to(key)` query it. The existing `callees`/`callers` sets are unchanged.
+
 - **Behavior change:** `slice` no longer executes anything unless you pass `--verify`. Previously every mode, including `--prompt`, could run project code.
 - Verification runs in a separate process with a time limit (`--timeout`, default 60s). Hangs, `sys.exit`, crashes and printed output in analyzed code no longer affect the analyzer. This is not a security sandbox.
 - Only dependencies reached through the call graph (matched by file and qualified name) are loaded; a same-named function in an unrelated file is no longer executed.

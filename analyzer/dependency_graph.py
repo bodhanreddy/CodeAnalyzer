@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Dict, List, Set, Tuple
 
+from .call_sites import CallSite, collect_call_sites
 from .models import FileASTInfo, FunctionInfo
 
 
@@ -19,6 +20,16 @@ class DependencyGraph:
     name_index: Dict[str, List[str]] = field(default_factory=dict)
     # Maps file_path -> set of imported internal file_paths
     file_imports: Dict[str, Set[str]] = field(default_factory=dict)
+    # Maps caller key -> its individual call expressions (see call_sites.py)
+    call_sites: Dict[str, List[CallSite]] = field(default_factory=dict)
+
+    def call_sites_from(self, caller_key: str) -> List[CallSite]:
+        """Every call expression inside ``caller_key``, in source order."""
+        return list(self.call_sites.get(caller_key, []))
+
+    def call_sites_to(self, callee_key: str) -> List[CallSite]:
+        """Every call expression, anywhere, that may invoke ``callee_key``."""
+        return [s for sites in self.call_sites.values() for s in sites if s.callee == callee_key]
 
     def get_transitive_dependencies(
         self, start_key: str, max_depth: int = 2
@@ -110,6 +121,7 @@ def build_dependency_graph(ast_infos: Dict[str, FileASTInfo]) -> DependencyGraph
         imported_files = graph.file_imports.get(src_file, set())
         src_classes = ast_infos[src_file].classes
         caller_class = _owner_class(fn_info.qualname, src_classes)
+        resolutions: Dict[str, List[str]] = {}  # call name as written -> callee keys
 
         for call_name in fn_info.calls:
             parts = call_name.split(".")
@@ -142,6 +154,7 @@ def build_dependency_graph(ast_infos: Dict[str, FileASTInfo]) -> DependencyGraph
                 candidates = [c for c in graph.name_index.get(short_name, []) if is_method[c]]
             candidates = list(dict.fromkeys(candidates))
             if not candidates:
+                resolutions[call_name] = []
                 continue
 
             resolved: List[str] = [
@@ -154,9 +167,11 @@ def build_dependency_graph(ast_infos: Dict[str, FileASTInfo]) -> DependencyGraph
             if not resolved and len(candidates) == 1:
                 resolved = candidates
 
+            resolutions[call_name] = list(resolved)  # recursion is kept: it is a real call site
             for target_key in resolved:
                 if target_key != key:
                     graph.callees[key].add(target_key)
                     graph.callers[target_key].add(key)
+        graph.call_sites[key] = collect_call_sites(key, fn_info, resolutions, graph.symbols, graph.name_index)
 
     return graph
