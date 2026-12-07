@@ -1,0 +1,49 @@
+{
+ "cases": [
+  {
+   "case": "debug wrong totals in process_payment",
+   "retrieved": [
+    "apply_discount",
+    "calculate_total",
+    "log_event",
+    "send_receipt"
+   ],
+   "missed": [
+    "validate_coupon"
+   ],
+   "noise": [
+    "log_event",
+    "send_receipt"
+   ],
+   "precision": 0.5,
+   "recall": 0.667,
+   "tokens": 316
+  },
+  {
+   "case": "change discount rule in apply_discount",
+   "retrieved": [
+    "validate_coupon"
+   ],
+   "missed": [],
+   "noise": [],
+   "precision": 1.0,
+   "recall": 1.0,
+   "tokens": 164
+  },
+  {
+   "case": "change tax in calculate_total",
+   "retrieved": [
+    "apply_discount",
+    "validate_coupon"
+   ],
+   "missed": [],
+   "noise": [],
+   "precision": 1.0,
+   "recall": 1.0,
+   "tokens": 238
+  }
+ ],
+ "mean_precision": 0.833,
+ "mean_recall": 0.889,
+ "mean_tokens": 239.3
+}
