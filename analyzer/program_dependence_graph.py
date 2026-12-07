@@ -78,12 +78,15 @@ class ProgramDependenceGraph:
 
     # ---- slicing
     def backward_slice(self, criteria: Iterable[int], variables: Optional[Set[str]] = None,
-                       max_nodes: Optional[int] = None) -> Set[int]:
+                       max_nodes: Optional[int] = None,
+                       node_variables: Optional[Dict[int, Set[str]]] = None) -> Set[int]:
         """Nodes that may influence ``criteria``.
 
         With ``variables`` the criterion statements themselves contribute only the data
         dependences on those variables (plus their control dependences), which is the usual
         "slice on variable v at statement s".  ``max_nodes`` bounds the result.
+        ``node_variables`` restricts, for the listed nodes (reached anywhere in the walk), which
+        variables' data dependences are followed; control dependences are always followed.
         """
         data_in: Dict[int, List[DataEdge]] = defaultdict(list)
         for e in self.data_edges:
@@ -103,6 +106,8 @@ class ProgramDependenceGraph:
                 break
             seen.add(n)
             restrict = variables if (n in start and variables is not None) else None
+            if restrict is None and node_variables and n in node_variables:
+                restrict = node_variables[n]
             for e in data_in.get(n, []):
                 if restrict is None or e.var in restrict:
                     work.append(e.src)
@@ -582,12 +587,15 @@ def _control_dependence(nodes: Dict[int, StmtNode], succ: Dict[int, List[int]], 
 # ------------------------------------------------------------------ public API
 
 
-def build_pdg(func: ast.FunctionDef | ast.AsyncFunctionDef, qualname: str = "", line_offset: int = 0
-              ) -> ProgramDependenceGraph:
+def build_pdg(func: ast.FunctionDef | ast.AsyncFunctionDef, qualname: str = "", line_offset: int = 0,
+              extra_weak_defs: Optional[Dict[int, Set[str]]] = None) -> ProgramDependenceGraph:
     """Build the program dependence graph of ``func``.
 
     ``line_offset`` is added to every line number (pass ``fn.start_line - 1`` when ``func`` was
     parsed from ``FunctionInfo.source`` so lines point into the real file).
+
+    ``extra_weak_defs`` maps a (offset-applied) line to names that the statement covering that
+    line may mutate without saying so, e.g. an argument a called function modifies.
     """
     b = _Builder(line_offset)
     a = func.args
@@ -600,6 +608,13 @@ def build_pdg(func: ast.FunctionDef | ast.AsyncFunctionDef, qualname: str = "", 
     exits = b.seq(func.body, [ENTRY])
     for n in exits:
         b.edge(n, EXIT)
+
+    for line, names in (extra_weak_defs or {}).items():
+        hits = [n for n in b.nodes.values() if n.id > EXIT and n.line <= line <= n.end_line]
+        if hits:
+            node = min(hits, key=lambda n: (n.end_line - n.line, -n.line))
+            node.weak_defs |= set(names)
+            node.uses |= set(names)
 
     reachable = _reachable_from(ENTRY, b.succ)
     for n, node in b.nodes.items():
