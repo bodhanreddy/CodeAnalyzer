@@ -23,13 +23,15 @@ used (``x = f(a)``) are not followed and are listed as uncertain.
 from __future__ import annotations
 
 import ast
+import builtins
+import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
 from .contract import MUTATING_METHODS
 from .call_sites import POSSIBLE, RESOLVED, CallSite
-from .dependency_graph import DependencyGraph
+from .dependency_graph import COMMON_METHODS, DependencyGraph
 from .procedure_summaries import ProcedureSummary, SummaryTable, compute_summaries
 
 _BLOCK_FIELDS = {"body", "orelse", "finalbody", "handlers", "cases"}
@@ -259,8 +261,10 @@ class InterproceduralAnalyzer:
     def _follow(self, result: InterproceduralSlice, key: str, first: CallSite, group: List[CallSite],
                 depth: int, max_depth: int, max_statements: Optional[int], work: list) -> None:
         if first.status == "unresolved":
-            if first.call_name.rsplit(".", 1)[-1] in MUTATING_METHODS:
-                return  # modelled as a mutation of the receiver by the PDG itself
+            last = first.call_name.rsplit(".", 1)[-1]
+            if last in MUTATING_METHODS or last in COMMON_METHODS or (
+                    "." not in first.call_name and hasattr(builtins, first.call_name)):
+                return  # builtin / container method: modelled by the PDG or not worth listing
             result.uncertain.append(Note(first.site_id, None,
                                          f"`{first.call_name}` is not a project function; effects unknown, "
                                          "all its arguments are kept"))
@@ -290,4 +294,5 @@ class InterproceduralAnalyzer:
                 continue
             result.followed.append(site)
             kind = "return value used" if site.context != "statement" else "side effects of the call"
-            work.append((callee, crit, None, depth + 1, f"{kind} at {site.site_id}"))
+            where = f"{os.path.basename(site.file_path)}:{site.line}"
+            work.append((callee, crit, None, depth + 1, f"{kind} at {where}"))

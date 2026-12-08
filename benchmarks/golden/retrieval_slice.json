@@ -1,0 +1,78 @@
+{
+ "cases": [
+  {
+   "case": "debug wrong totals in process_payment",
+   "retrieved": [
+    "apply_discount",
+    "calculate_total",
+    "validate_coupon"
+   ],
+   "missed": [],
+   "noise": [],
+   "precision": 1.0,
+   "recall": 1.0,
+   "tokens": 112
+  },
+  {
+   "case": "change discount rule in apply_discount",
+   "retrieved": [
+    "validate_coupon"
+   ],
+   "missed": [],
+   "noise": [],
+   "precision": 1.0,
+   "recall": 1.0,
+   "tokens": 43
+  },
+  {
+   "case": "change tax in calculate_total",
+   "retrieved": [
+    "apply_discount",
+    "validate_coupon"
+   ],
+   "missed": [],
+   "noise": [],
+   "precision": 1.0,
+   "recall": 1.0,
+   "tokens": 82
+  },
+  {
+   "case": "total of a cart (a formatting helper and an audit call do not matter)",
+   "retrieved": [
+    "lookup_price",
+    "price_line"
+   ],
+   "missed": [],
+   "noise": [],
+   "precision": 1.0,
+   "recall": 1.0,
+   "tokens": 74
+  },
+  {
+   "case": "report rows (callees fill a list passed to them)",
+   "retrieved": [
+    "add_header",
+    "add_rows"
+   ],
+   "missed": [],
+   "noise": [],
+   "precision": 1.0,
+   "recall": 1.0,
+   "tokens": 56
+  },
+  {
+   "case": "mutation through an alias (known gap)",
+   "retrieved": [],
+   "missed": [
+    "fill_via_alias"
+   ],
+   "noise": [],
+   "precision": 1.0,
+   "recall": 0.0,
+   "tokens": 13
+  }
+ ],
+ "mean_precision": 1.0,
+ "mean_recall": 0.833,
+ "mean_tokens": 63.3
+}

@@ -11,6 +11,7 @@ import argparse
 from .cfg_taint import analyze_taint_in_file, build_cfg
 from .patcher import generate_unified_diff
 from .program_dependence_graph import build_pdg
+from .slice_retrieval import retrieve_context
 from .confidence import at_least
 from .context_reducer import SymbolError
 from .isolation import DEFAULT_TIMEOUT
@@ -313,6 +314,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_pdg.add_argument("--forward", action="store_true", help="Slice forward instead of backward")
     p_pdg.add_argument("--json", action="store_true", help="Print the whole graph as JSON instead of a slice")
 
+    p_ret = sub.add_parser(
+        "retrieve", formatter_class=fmt, help="Dependence-guided context for a function's value, with reasons.",
+        description=("Statements a reader needs to understand SYMBOL's return value (or --line), across calls,\n"
+                     "with why each is included, what was left out, and what is uncertain.\n"
+                     "No similarity search or learned retrieval; follows dependences only."),
+    )
+    p_ret.add_argument("path", help="Project directory")
+    p_ret.add_argument("symbol", help="Function: name, Class.method, or file.py::name")
+    p_ret.add_argument("--line", type=int, help="Slice from this file line instead of the return value")
+    p_ret.add_argument("--var", help="Only follow dependences on this variable at --line")
+    p_ret.add_argument("--depth", type=int, default=3, help="Maximum call depth (default 3)")
+    p_ret.add_argument("--budget", type=int, help="Approximate token budget; deepest functions are dropped first")
+    p_ret.add_argument("--json", action="store_true", help="Print the full result as JSON")
+
     sub.add_parser("demo", help="Run an end-to-end demo on the bundled sample_project.")
 
     args = parser.parse_args(argv)
@@ -404,6 +419,30 @@ def _dispatch(args, parser) -> int:
                 return 0
         print(f"Function '{args.function}' not found.", file=sys.stderr)
         return 1
+
+    if args.command == "retrieve":
+        try:
+            summary = analyze_codebase(args.path)
+            result = retrieve_context(summary.dependency_graph, args.symbol, line=args.line,
+                                      variables={args.var} if args.var else None,
+                                      max_depth=args.depth, token_budget=args.budget)
+        except (SymbolError, ValueError, KeyError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(result.to_dict(), indent=2))
+            return 0
+        print(f"Context for {result.target.split('::')[-1]} ({result.criterion}), ~{result.tokens} tokens\n")
+        print(result.render())
+        if result.excluded:
+            print("\nLeft out:")
+            for e in result.excluded:
+                print(f"  - {e.qualname}: {e.reason}")
+        if result.uncertain:
+            print("\nUncertain:")
+            for n in result.uncertain:
+                print(f"  - {n.reason}")
+        return 0
 
     if args.command == "pdg":
         tree = _parse_python_file(args.file)

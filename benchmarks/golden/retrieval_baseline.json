@@ -41,9 +41,57 @@
    "precision": 1.0,
    "recall": 1.0,
    "tokens": 238
+  },
+  {
+   "case": "total of a cart (a formatting helper and an audit call do not matter)",
+   "retrieved": [
+    "audit_checkout",
+    "format_currency",
+    "lookup_price",
+    "price_line",
+    "write_log"
+   ],
+   "missed": [],
+   "noise": [
+    "audit_checkout",
+    "format_currency",
+    "write_log"
+   ],
+   "precision": 0.4,
+   "recall": 1.0,
+   "tokens": 304
+  },
+  {
+   "case": "report rows (callees fill a list passed to them)",
+   "retrieved": [
+    "add_header",
+    "add_rows",
+    "send_metrics"
+   ],
+   "missed": [],
+   "noise": [
+    "send_metrics"
+   ],
+   "precision": 0.667,
+   "recall": 1.0,
+   "tokens": 180
+  },
+  {
+   "case": "mutation through an alias (known gap)",
+   "retrieved": [
+    "fill_via_alias",
+    "send_metrics"
+   ],
+   "missed": [],
+   "noise": [
+    "send_metrics"
+   ],
+   "precision": 0.5,
+   "recall": 1.0,
+   "tokens": 134
   }
  ],
- "mean_precision": 0.833,
- "mean_recall": 0.889,
- "mean_tokens": 239.3
+ "mean_precision": 0.678,
+ "mean_recall": 0.945,
+ "mean_tokens": 222.7
 }
