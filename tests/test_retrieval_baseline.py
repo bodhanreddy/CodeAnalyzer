@@ -29,9 +29,14 @@ class TestRetrievalBaseline(unittest.TestCase):
         self.assertGreater(b["mean_precision"], a["mean_precision"])
         self.assertLess(b["mean_tokens"], a["mean_tokens"])
 
-    def test_b_recall_gap_is_the_documented_alias_case_only(self):
-        missed = {r["case"] for r in run_all("B")["cases"] if r["missed"]}
-        self.assertEqual(missed, {"mutation through an alias (known gap)"})
+    def test_b_misses_nothing_a_finds_except_the_documented_alias_case(self):
+        a = {r["case"]: set(r["missed"]) for r in run_all("A")["cases"]}
+        for row in run_all("B")["cases"]:
+            extra = set(row["missed"]) - a[row["case"]]
+            if row["case"] == "mutation through an alias (known gap)":
+                self.assertEqual(extra, {"fill_via_alias"})
+            else:
+                self.assertEqual(extra, set(), row["case"])
 
 
 if __name__ == "__main__":

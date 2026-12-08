@@ -10,10 +10,12 @@ its reason (``excluded``), and everything that could not be decided is listed to
 What this deliberately is not: there is no similarity search, embedding, or learned retrieval
 (DraCo/GraphCoder-style retrieval and DyRetriever are not implemented), and it does not try to
 find callers that depend on the target.  It only follows what the target's value depends on.
-It is a *separate* path; ``slice`` and ``--prompt`` are unchanged.
+``slice --retrieval slice`` uses it to narrow the callee code of the prompt (opt-in); the
+default ``slice`` and ``--prompt`` output is unchanged.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set
@@ -80,7 +82,7 @@ class RetrievalResult:
 
 def _render_lines(path: str, def_line: int, lines: List[int]) -> str:
     try:
-        src = Path(path).read_text(encoding="utf-8").splitlines()
+        src = re.split(r"\r\n|\r|\n", Path(path).read_text(encoding="utf-8"))  # not str.splitlines(): U+2028 etc.
     except (OSError, UnicodeDecodeError):
         return ""
     wanted = sorted(set(lines) | {def_line})
@@ -129,6 +131,9 @@ def retrieve_context(graph: DependencyGraph, symbol: str, line: Optional[int] = 
             total -= victim.tokens
             excluded.append(ExcludedFunction(victim.key, victim.qualname,
                                              f"dropped to fit the {token_budget}-token budget (depth {victim.depth})"))
+        if total > token_budget:
+            sl.uncertain.append(Note(key, None, f"the target alone (~{total} tokens) is larger than the "
+                                                f"{token_budget}-token budget; nothing more could be dropped"))
     kept = {f.key for f in included}
     callees, _ = graph.get_transitive_dependencies(key, max_depth=max_depth)
     for c in callees:

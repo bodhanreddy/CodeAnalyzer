@@ -31,7 +31,7 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from .contract import MUTATING_METHODS
 
@@ -79,7 +79,8 @@ class ProgramDependenceGraph:
     # ---- slicing
     def backward_slice(self, criteria: Iterable[int], variables: Optional[Set[str]] = None,
                        max_nodes: Optional[int] = None,
-                       node_variables: Optional[Dict[int, Set[str]]] = None) -> Set[int]:
+                       node_variables: Optional[Dict[int, Set[str]]] = None,
+                       include_jumps: bool = False) -> Set[int]:
         """Nodes that may influence ``criteria``.
 
         With ``variables`` the criterion statements themselves contribute only the data
@@ -87,6 +88,9 @@ class ProgramDependenceGraph:
         "slice on variable v at statement s".  ``max_nodes`` bounds the result.
         ``node_variables`` restricts, for the listed nodes (reached anywhere in the walk), which
         variables' data dependences are followed; control dependences are always followed.
+        ``include_jumps`` adds the ``break`` / ``continue`` / ``return`` / ``raise`` statements that sit
+        under a branch the slice contains, and the ``except`` / ``case`` header of a kept body.  Nothing *depends* on a jump, so a plain slice would show
+        ``if cond:`` with its ``break`` missing, which misleads a reader and is not executable.
         """
         data_in: Dict[int, List[DataEdge]] = defaultdict(list)
         for e in self.data_edges:
@@ -98,20 +102,34 @@ class ProgramDependenceGraph:
         start = {c for c in criteria if c in self.nodes}
         seen: Set[int] = set()
         work = sorted(start)
-        while work:
-            n = work.pop(0)
-            if n in seen:
-                continue
-            if max_nodes is not None and len(seen) >= max_nodes:
+        jumps = [n.id for n in self.nodes.values() if n.kind in ("break", "continue", "return", "raise")]
+        while True:
+            while work:
+                n = work.pop(0)
+                if n in seen:
+                    continue
+                if max_nodes is not None and len(seen) >= max_nodes:
+                    work = []
+                    break
+                seen.add(n)
+                restrict = variables if (n in start and variables is not None) else None
+                if restrict is None and node_variables and n in node_variables:
+                    restrict = node_variables[n]
+                for e in data_in.get(n, []):
+                    if restrict is None or e.var in restrict:
+                        work.append(e.src)
+                work.extend(control_in.get(n, []))
+            if not include_jumps:
                 break
-            seen.add(n)
-            restrict = variables if (n in start and variables is not None) else None
-            if restrict is None and node_variables and n in node_variables:
-                restrict = node_variables[n]
-            for e in data_in.get(n, []):
-                if restrict is None or e.var in restrict:
-                    work.append(e.src)
-            work.extend(control_in.get(n, []))
+            more = [j for j in jumps if j not in seen
+                    and any(c in seen and c != ENTRY for c in control_in.get(j, []))]  # ENTRY is always in a slice
+            # ``except X:`` / ``case P:`` lines: nothing depends on them, but a kept body needs its header
+            more += [n.id for n in self.nodes.values()
+                     if n.kind in ("except", "case") and n.id not in seen and n.reachable
+                     and any(t in seen for t in self.succ.get(n.id, []))]
+            if not more or (max_nodes is not None and len(seen) >= max_nodes):
+                break
+            work = more
         return {n for n in seen if self.nodes[n].reachable}
 
     def forward_slice(self, criteria: Iterable[int], max_nodes: Optional[int] = None) -> Set[int]:
@@ -163,23 +181,44 @@ class ProgramDependenceGraph:
 # --------------------------------------------------------------- defs and uses
 
 
+def _target_names(target: ast.AST) -> Set[str]:
+    return {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
+
+
 def _loads(node: Optional[ast.AST]) -> Set[str]:
-    """Names read by an expression (comprehension and lambda variables excluded)."""
-    if node is None:
-        return set()
-    loaded: Set[str] = set()
-    bound: Set[str] = set()
-    for n in ast.walk(node):
+    """Names read by an expression.  Lambda parameters and comprehension variables hide the
+    outer name only inside their own scope (``x + (lambda x: x)(1)`` still reads ``x``)."""
+    found: Set[str] = set()
+
+    def visit(n: ast.AST, bound: frozenset) -> None:
         if isinstance(n, ast.Name):
-            if isinstance(n.ctx, ast.Load):
-                loaded.add(n.id)
-            elif isinstance(n.ctx, ast.Store) and not _is_walrus_target(node, n):
-                bound.add(n.id)  # comprehension target
-        elif isinstance(n, ast.Lambda):
+            if isinstance(n.ctx, ast.Load) and n.id not in bound:
+                found.add(n.id)
+            return
+        if isinstance(n, ast.Lambda):
             a = n.args
-            bound.update(x.arg for x in a.posonlyargs + a.args + a.kwonlyargs)
-            bound.update(x.arg for x in (a.vararg, a.kwarg) if x is not None)
-    return loaded - bound
+            params = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs}
+            params |= {x.arg for x in (a.vararg, a.kwarg) if x is not None}
+            for d in list(a.defaults) + [d for d in a.kw_defaults if d is not None]:
+                visit(d, bound)  # defaults are evaluated outside the lambda
+            visit(n.body, bound | params)
+            return
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            inner = bound
+            for index, gen in enumerate(n.generators):
+                visit(gen.iter, bound if index == 0 else inner)  # first iterable is evaluated outside
+                inner = inner | _target_names(gen.target)
+                for cond in gen.ifs:
+                    visit(cond, inner)
+            for part in ([n.key, n.value] if isinstance(n, ast.DictComp) else [n.elt]):
+                visit(part, inner)
+            return
+        for child in ast.iter_child_nodes(n):
+            visit(child, bound)
+
+    if node is not None:
+        visit(node, frozenset())
+    return found
 
 
 def _is_walrus_target(root: ast.AST, name: ast.Name) -> bool:
@@ -312,12 +351,14 @@ class _Builder:
 
     def _s_Delete(self, s: ast.Delete, preds):
         strong: Set[str] = set()
+        weak: Set[str] = set()
         reads: Set[str] = set()
         for t in s.targets:
-            a, _, c = _split_target(t)
+            a, w, c = _split_target(t)
             strong |= a
+            weak |= w  # ``del d[k]`` changes ``d`` without rebinding it
             reads |= c
-        return self._simple(s, "delete", preds, defs=strong, uses=reads)
+        return self._simple(s, "delete", preds, defs=strong, weak=weak, uses=reads | weak)
 
     def _s_Import(self, s: ast.Import, preds):
         names = {(a.asname or a.name.split(".")[0]) for a in s.names}
@@ -436,7 +477,7 @@ class _Builder:
     _s_AsyncWith = _s_With
 
     def _s_Try(self, s: ast.Try, preds):
-        t = self._stmt_node(s, "try")
+        t = self._new("try", s.lineno + self.offset, s.lineno + self.offset, "try:")  # header line only
         self._connect(preds, t)
         first = self.next_id
         body_exits = self.seq(s.body, [t])

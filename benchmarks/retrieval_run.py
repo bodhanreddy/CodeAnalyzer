@@ -68,7 +68,7 @@ CASES: List[Dict[str, Any]] = [
 def run_case(case: Dict[str, Any], depth: int = 2, config: str = "A") -> Dict[str, Any]:
     summary = analyze_codebase(str(ROOT / "retrieval" / case["project"]), exclude_tests=False)
     if config == "B":
-        res = retrieve_context(summary.dependency_graph, case["target"], max_depth=depth + 1)
+        res = retrieve_context(summary.dependency_graph, case["target"], max_depth=depth)
         got = {k.split("::")[-1] for k in res.included_keys} - {res.target.split("::")[-1]}
         tokens = res.tokens
     else:

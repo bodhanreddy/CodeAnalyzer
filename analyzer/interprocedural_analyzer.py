@@ -12,13 +12,16 @@ Starting from a statement (or the return value) of a *target* function, the slic
    ignores ``b``;
 5. repeats in the callee, up to ``max_depth`` calls away.
 
-Everything the slice leaves out or cannot decide is reported (``skipped``, ``uncertain``) with a
-reason instead of being silently dropped.
+What the slice leaves out because of depth, budget or "callee has nothing this call needs" is
+reported in ``skipped``; unresolved or ambiguous calls are reported in ``uncertain``.  NOT
+reported: calls to functions without a dependence graph, builtin and container methods (the
+PDG models the mutating ones), reads of globals and of object attributes set elsewhere, and
+calls made through nested functions or closures.
 
 Limits (also in the PR description): this is a summary-based approximation, not the HRB system
 dependence graph with its linkage grammar.  No aliasing; calls are matched by name and
-signature; unresolved calls keep all their arguments; side effects of a callee whose result is
-used (``x = f(a)``) are not followed and are listed as uncertain.
+signature; unresolved calls keep all their arguments.  A callee's side effects (argument
+mutation, global writes) are followed even when its result is used.
 """
 from __future__ import annotations
 
@@ -32,7 +35,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from .contract import MUTATING_METHODS
 from .call_sites import POSSIBLE, RESOLVED, CallSite
 from .dependency_graph import COMMON_METHODS, DependencyGraph
-from .procedure_summaries import ProcedureSummary, SummaryTable, compute_summaries
+from .procedure_summaries import SummaryTable, compute_summaries
 
 _BLOCK_FIELDS = {"body", "orelse", "finalbody", "handlers", "cases"}
 
@@ -100,6 +103,16 @@ def _header_nodes(stmt: ast.stmt) -> List[ast.AST]:
     return out
 
 
+def _is_pure(expr: ast.AST) -> bool:
+    """True when evaluating ``expr`` cannot change anything: no call, walrus, await or yield.
+
+    Only such arguments may be dropped; ``h(v := compute(), g(x))`` must keep what the argument
+    expressions do, whether or not ``h`` uses the values.
+    """
+    return not any(isinstance(n, (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom))
+                   for n in ast.walk(expr))
+
+
 def _loads(nodes: List[ast.AST], skip: Set[int]) -> Set[str]:
     found: Set[str] = set()
 
@@ -140,7 +153,8 @@ class InterproceduralAnalyzer:
             cs = self.table.get(site.callee)
             if cs is None or site.status not in (RESOLVED, POSSIBLE):
                 return None
-            needed.append(set(cs.return_params) if used else set(cs.effect_params))
+            # A call may mutate an argument or write a global even when its result is used.
+            needed.append((set(cs.return_params) if used else set()) | set(cs.effect_params))
         return needed
 
     def _node_restrictions(self, key: str) -> Tuple[Dict[int, Set[str]], List[Note]]:
@@ -148,7 +162,7 @@ class InterproceduralAnalyzer:
         pdg = self.table.pdgs[key]
         fn = self.graph.symbols[key]
         fn_node = self.table.ast_nodes[key]
-        offset = fn.start_line - 1
+        offset = fn.start_line - 1 - self.table.shifts.get(key, 0)
         restrictions: Dict[int, Set[str]] = {}
         notes: List[Note] = []
         for node in pdg.nodes.values():
@@ -171,7 +185,7 @@ class InterproceduralAnalyzer:
                     for index, expr in enumerate(exprs):
                         if index >= len(group[0].args):
                             continue
-                        if all(index < len(site.args) and site.args[index].param is not None
+                        if _is_pure(expr) and all(index < len(site.args) and site.args[index].param is not None
                                and not site.args[index].param.startswith("*")
                                and site.args[index].param not in need
                                for site, need in zip(group, needed)):
@@ -192,16 +206,15 @@ class InterproceduralAnalyzer:
         nodes: Set[int] = set()
         if group_site.context != "statement":
             nodes |= set(pdg.return_nodes())
-        else:
-            for n in pdg.nodes.values():
-                if n.id > 1 and n.reachable and (
-                        (n.weak_defs & set(cs.mutated_params)) or (n.defs & cs.global_writes)):
-                    nodes.add(n.id)
-            for sid in cs.effect_sites:
-                for site in self._by_site(callee).get(sid, []):
-                    hit = pdg.node_at_line(site.line)
-                    if hit:
-                        nodes.add(hit.id)
+        for n in pdg.nodes.values():  # side effects are followed whether or not the result is used
+            if n.id > 1 and n.reachable and (
+                    (n.weak_defs & set(cs.mutated_params)) or (n.defs & cs.global_writes)):
+                nodes.add(n.id)
+        for sid in cs.effect_sites:
+            for site in self._by_site(callee).get(sid, []):
+                hit = pdg.node_at_line(site.line)
+                if hit:
+                    nodes.add(hit.id)
         return nodes
 
     # -- the slice
@@ -215,6 +228,14 @@ class InterproceduralAnalyzer:
         if line is None:
             criteria = set(pdg.return_nodes())
             why = "target: return value"
+            if not criteria:
+                fn = self.graph.symbols[target_key]
+                result.functions[target_key] = FunctionSlice(target_key, set(), [fn.start_line],
+                                                             [why + " (function never returns a value)"], 0)
+                result.uncertain.append(Note(target_key, None,
+                                             "the function has no return statement; nothing to slice from "
+                                             "(pass a line to slice from a statement)"))
+                return result
         else:
             node = pdg.node_at_line(line)
             if node is None:
@@ -234,7 +255,7 @@ class InterproceduralAnalyzer:
             if key not in restr_cache:
                 restr_cache[key] = self._node_restrictions(key)
             restrictions, notes = restr_cache[key]
-            nodes = pdg.backward_slice(crit, variables_, node_variables=restrictions)
+            nodes = pdg.backward_slice(crit, variables_, node_variables=restrictions, include_jumps=True)
             fs = result.functions.setdefault(key, FunctionSlice(key, depth=depth))
             fs.depth = min(fs.depth, depth)
             fs.nodes |= nodes
@@ -284,15 +305,10 @@ class InterproceduralAnalyzer:
                 result.skipped.append(Note(site.site_id, callee, f"statement budget ({max_statements}) reached"))
                 continue
             crit = self._callee_criteria(callee, site)
-            cs = self.table[callee]
-            if site.context != "statement" and (cs.mutated_params or cs.global_writes):
-                what = sorted(set(cs.mutated_params) | cs.global_writes)
-                result.uncertain.append(Note(site.site_id, callee,
-                                             f"result is used; side effects on {', '.join(what)} are not followed"))
             if not crit:
                 result.skipped.append(Note(site.site_id, callee, "callee has nothing this call needs"))
                 continue
             result.followed.append(site)
-            kind = "return value used" if site.context != "statement" else "side effects of the call"
+            kind = "return value and side effects" if site.context != "statement" else "side effects of the call"
             where = f"{os.path.basename(site.file_path)}:{site.line}"
             work.append((callee, crit, None, depth + 1, f"{kind} at {where}"))

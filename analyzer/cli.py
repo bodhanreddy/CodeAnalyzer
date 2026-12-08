@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import sys
 import tokenize
 from pathlib import Path
@@ -467,7 +468,7 @@ def _dispatch(args, parser) -> int:
         else:
             chosen = pdg.backward_slice([node.id], {args.var} if args.var else None)
         with tokenize.open(args.file) as fh:
-            source = fh.read().splitlines()
+            source = re.split(r"\r\n|\r|\n", fh.read())  # not str.splitlines(): U+2028 etc. are not Python newlines
         print(f"Slice of {args.function} {'forward from' if args.forward else 'backward from'} line {node.line} "
               f"({node.text}); {len(chosen & {n for n in pdg.nodes if n > 1})} statements")
         for line in pdg.lines_of(chosen):
