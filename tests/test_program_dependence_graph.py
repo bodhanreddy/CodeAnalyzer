@@ -2,7 +2,7 @@ import ast
 import textwrap
 import unittest
 
-from analyzer.program_dependence_graph import ENTRY, build_pdg
+from analyzer.program_dependence_graph import build_pdg
 
 
 def _pdg(code):
@@ -112,6 +112,21 @@ class TestDataDependence(unittest.TestCase):
         self.assertEqual(p.node_at_line(3).uses, {"items", "k"})  # x is a comprehension variable, not a use
         self.assertIn("n", p.node_at_line(2).defs)
 
+    def test_lambda_and_comprehension_variables_hide_only_their_own_scope(self):
+        p = _pdg("""
+            def f(x, r):
+                x = x + 1
+                z = x + (lambda x: x)(1)
+                i = 2
+                i = i * 2
+                t = i + sum(i for i in r)
+                return z, t
+        """)
+        self.assertIn("x", p.node_at_line(3).uses)   # the outer x is still read
+        self.assertIn("i", p.node_at_line(6).uses)   # and so is the outer i
+        self.assertIn(2, _back(p, 3))                # so line 2 stays in z's slice
+        self.assertIn(5, _back(p, 6))
+
     def test_forward_slice(self):
         p = _pdg("""
             def f(a, b):
@@ -145,7 +160,7 @@ class TestControlDependence(unittest.TestCase):
                 return z
         """)
         self.assertIn(2, _back(p, 4))  # reaching line 4 depends on `x < 0` being false
-        self.assertNotIn(2, _back(p, 2) - {2})
+        self.assertEqual(_back(p, 2), {2})  # the guard itself depends on nothing but the parameter
 
     def test_loop_body_depends_on_the_loop_header(self):
         p = _pdg("""
@@ -165,6 +180,7 @@ class TestControlDependence(unittest.TestCase):
                 y = 1
                 return x
         """)
+        self.assertIn(2, _back(p, 4))
         self.assertNotIn(3, _back(p, 4))
 
     def test_break_and_continue_create_dependence(self):
@@ -253,7 +269,7 @@ class TestReachability(unittest.TestCase):
                 return d
         """)
         got = p.backward_slice([p.node_at_line(5).id], max_nodes=2)
-        self.assertLessEqual(len(got), 2)
+        self.assertEqual(len(got), 2)  # bounded, but not empty
 
     def test_to_dict_is_serializable(self):
         import json

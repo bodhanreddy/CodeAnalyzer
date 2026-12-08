@@ -74,13 +74,28 @@ class Signature:
     kwarg: Optional[str]
 
 
+def parse_def(source: str) -> Tuple[Optional[ast.AST], int]:
+    """Parse the ``def`` in ``source`` (a method is indented; its strings may not be).
+
+    Returns ``(function node, shift)``; subtract ``shift`` from the node's line numbers to get
+    lines relative to ``source``.  ``(None, 0)`` when it cannot be parsed.
+    """
+    candidates = ((textwrap.dedent(source), 0), ("if 1:\n" + source, 1))  # 2nd: flush-left docstrings/strings
+    for text, shift in candidates:
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        body = tree.body[0].body if shift and tree.body and isinstance(tree.body[0], ast.If) else tree.body
+        node = next((n for n in body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+        if node is not None:
+            return node, shift
+    return None, 0
+
+
 def read_signature(fn: FunctionInfo) -> Optional[Signature]:
     """Parameters of ``fn`` taken from its source (``FunctionInfo.args`` loses the kinds)."""
-    try:
-        tree = ast.parse(textwrap.dedent(fn.source))
-    except SyntaxError:
-        return None
-    node = next((n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    node, _ = parse_def(fn.source)
     if node is None:
         return None
     a = node.args
@@ -98,11 +113,18 @@ def bind_arguments(call: ast.Call, sig: Signature, drop_first: bool) -> Tuple[Li
     bindings: List[ArgBinding] = []
     unbound: List[str] = []
     position = 0
+    after_star = False  # ``f(*xs, y)``: how many values ``*xs`` supplies is unknown, so ``y`` cannot be placed
     for arg in call.args:
         text = ast.unparse(arg)
         if isinstance(arg, ast.Starred):
             bindings.append(ArgBinding(text, None, "star"))
             unbound.append(text)
+            after_star = True
+            continue
+        if after_star:
+            bindings.append(ArgBinding(text, None, "positional"))
+            unbound.append(text)
+            position += 1
             continue
         if position < len(params):
             bindings.append(ArgBinding(text, params[position], "positional"))
@@ -187,11 +209,7 @@ def collect_call_sites(
 
     ``resolutions`` maps a call name as written to the callee keys the graph resolved it to.
     """
-    try:
-        tree = ast.parse(textwrap.dedent(fn.source))
-    except SyntaxError:
-        return []
-    fn_node = next((n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    fn_node, shift = parse_def(fn.source)
     if fn_node is None:
         return []
 
@@ -200,12 +218,16 @@ def collect_call_sites(
         name = _call_name(call.func)
         if not name:
             continue  # ``f()()`` / ``x[0]()``: nothing static to say
-        line = fn.start_line + call.lineno - 1
+        line = fn.start_line + call.lineno - 1 - shift
         site_id = f"{key}@{line}:{call.col_offset}"
         targets = [t for t in resolutions.get(name, []) if t in symbols]
         if not targets:
             sites.append(CallSite(site_id, key, None, name, fn.file_path, line, call.col_offset, UNRESOLVED,
-                                  [ArgBinding(ast.unparse(a), None, "positional") for a in call.args],
+                                  [ArgBinding(ast.unparse(a), None, "star" if isinstance(a, ast.Starred)
+                                              else "positional") for a in call.args]
+                                  + [ArgBinding(ast.unparse(k.value) if k.arg else f"**{ast.unparse(k.value)}",
+                                                None, "keyword" if k.arg else "double_star")
+                                     for k in call.keywords],
                                   [], names, context))
             continue
         status = RESOLVED if len(targets) == 1 else POSSIBLE

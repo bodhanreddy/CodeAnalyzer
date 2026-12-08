@@ -111,7 +111,7 @@ class TestSlicing(unittest.TestCase):
         self.assertEqual(res.functions[_key(g, "outer")].lines, [4, 5, 6])
         self.assertIn(_key(g, "fill"), res.functions)
 
-    def test_side_effects_of_a_used_result_are_reported_as_uncertain(self):
+    def test_side_effects_of_a_callee_are_followed_even_when_its_result_is_used(self):
         g, _, an = _setup("""
             LOG = []
             def tally(x):
@@ -122,7 +122,7 @@ class TestSlicing(unittest.TestCase):
                 return tally(a)
         """)
         res = an.slice(_key(g, "top"))
-        self.assertTrue(any("LOG" in n.reason for n in res.uncertain))
+        self.assertIn(4, res.functions[_key(g, "tally")].lines)  # `LOG = LOG + [x]`
 
     def test_depth_limit_and_budget_are_reported(self):
         g, _, an = _setup("""

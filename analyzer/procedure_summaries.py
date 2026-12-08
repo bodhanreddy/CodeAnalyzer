@@ -8,7 +8,6 @@ affects its callers:
                        (``items.append(x)``, ``self.total = ...``, or passing it to a function
                        that mutates it)
 * ``global_writes``    names declared ``global`` that the function (or a callee) assigns
-* ``free_names``       names read with no local definition (globals, imports, builtins excluded)
 * ``opaque_calls``     calls that did not resolve to a project function; their effects are unknown
 * ``effect_sites``     call sites in this function that carry a callee's mutation or global write
 
@@ -21,18 +20,13 @@ propagation come from the first, call-blind pass.
 from __future__ import annotations
 
 import ast
-import builtins
-import textwrap
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
 
-from .call_sites import POSSIBLE, RESOLVED, CallSite, Signature, read_signature
+from .call_sites import POSSIBLE, RESOLVED, CallSite, parse_def
 from .dependency_graph import DependencyGraph
 from .models import FunctionInfo
 from .program_dependence_graph import ProgramDependenceGraph, build_pdg
-
-_BUILTINS = set(dir(builtins))
-
 
 @dataclass
 class ProcedureSummary:
@@ -41,7 +35,6 @@ class ProcedureSummary:
     return_params: Set[str] = field(default_factory=set)
     mutated_params: Dict[str, Set[str]] = field(default_factory=dict)
     global_writes: Set[str] = field(default_factory=set)
-    free_names: Set[str] = field(default_factory=set)
     opaque_calls: List[str] = field(default_factory=list)
     effect_sites: Set[str] = field(default_factory=set)
 
@@ -57,7 +50,7 @@ class ProcedureSummary:
         return {
             "key": self.key, "params": self.params, "return_params": sorted(self.return_params),
             "mutated_params": {k: sorted(v) for k, v in sorted(self.mutated_params.items())},
-            "global_writes": sorted(self.global_writes), "free_names": sorted(self.free_names),
+            "global_writes": sorted(self.global_writes),
             "opaque_calls": self.opaque_calls, "effect_sites": sorted(self.effect_sites),
         }
 
@@ -68,6 +61,7 @@ class SummaryTable:
     pdgs: Dict[str, ProgramDependenceGraph]
     # key -> parsed function node, kept so the slicer can look at the statements again
     ast_nodes: Dict[str, ast.AST]
+    shifts: Dict[str, int] = field(default_factory=dict)  # key -> lines the parsed text is shifted by
 
     def __getitem__(self, key: str) -> ProcedureSummary:
         return self.summaries[key]
@@ -76,12 +70,9 @@ class SummaryTable:
         return self.summaries.get(key) if key else None
 
 
-def parse_function(fn: FunctionInfo) -> Optional[ast.AST]:
-    try:
-        tree = ast.parse(textwrap.dedent(fn.source))
-    except SyntaxError:
-        return None
-    return next((n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+def parse_function(fn: FunctionInfo):
+    """(function node, line shift) - see ``call_sites.parse_def``."""
+    return parse_def(fn.source)
 
 
 def _params(node: ast.AST) -> List[str]:
@@ -139,7 +130,7 @@ def _bound_names(site: CallSite, callee: ProcedureSummary, param: str) -> Set[st
     return out
 
 
-def _intra_summary(key: str, fn: FunctionInfo, node: ast.AST, pdg: ProgramDependenceGraph) -> ProcedureSummary:
+def _intra_summary(key: str, node: ast.AST, pdg: ProgramDependenceGraph) -> ProcedureSummary:
     s = ProcedureSummary(key, _params(node))
     s.return_params = pdg.parameters_reached(pdg.backward_slice(pdg.return_nodes()))
     for p in s.params:
@@ -148,13 +139,6 @@ def _intra_summary(key: str, fn: FunctionInfo, node: ast.AST, pdg: ProgramDepend
             s.mutated_params[p] = {p} | (pdg.parameters_reached(pdg.backward_slice(nodes)) & set(s.params))
     s.global_writes = {g for g in _global_decls(node)
                        if any(g in n.defs for n in pdg.nodes.values() if n.id > 1)}
-    local = set(s.params)
-    for n in pdg.nodes.values():
-        local |= n.defs
-    free: Set[str] = set()
-    for names in pdg.free_uses.values():
-        free |= names
-    s.free_names = {n for n in free if n not in _BUILTINS and n not in s.params}
     return s
 
 
@@ -181,7 +165,7 @@ def _propagate(graph: DependencyGraph, summaries: Dict[str, ProcedureSummary]
                 if cs.global_writes and site.site_id not in s.effect_sites:
                     s.effect_sites.add(site.site_id)
                     changed = True
-                for mp, sources in cs.mutated_params.items():
+                for mp, sources in list(cs.mutated_params.items()):  # ``cs`` may be ``s`` (recursion)
                     targets = _bound_names(site, cs, mp)
                     if not targets:
                         continue
@@ -214,16 +198,18 @@ def _propagate(graph: DependencyGraph, summaries: Dict[str, ProcedureSummary]
 def compute_summaries(graph: DependencyGraph) -> SummaryTable:
     """Summaries for every function of ``graph``."""
     nodes: Dict[str, ast.AST] = {}
+    shifts: Dict[str, int] = {}
     for key, fn in graph.symbols.items():
-        node = parse_function(fn)
+        node, shift = parse_function(fn)
         if node is not None:
             nodes[key] = node
+            shifts[key] = shift
 
     def build(key: str, extra: Optional[Dict[int, Set[str]]] = None) -> ProgramDependenceGraph:
-        return build_pdg(nodes[key], key, graph.symbols[key].start_line - 1, extra)  # type: ignore[arg-type]
+        return build_pdg(nodes[key], key, graph.symbols[key].start_line - 1 - shifts[key], extra)  # type: ignore[arg-type]
 
     pdgs = {k: build(k) for k in nodes}
-    summaries = {k: _intra_summary(k, graph.symbols[k], nodes[k], pdgs[k]) for k in nodes}
+    summaries = {k: _intra_summary(k, nodes[k], pdgs[k]) for k in nodes}
     weak = _propagate(graph, summaries)
 
     # Second pass: a call that mutates an argument is a definition of that argument.
@@ -231,15 +217,13 @@ def compute_summaries(graph: DependencyGraph) -> SummaryTable:
         if extra:
             pdgs[key] = build(key, extra)
             old = summaries[key]
-            fresh = _intra_summary(key, graph.symbols[key], nodes[key], pdgs[key])
+            fresh = _intra_summary(key, nodes[key], pdgs[key])
             fresh.global_writes |= old.global_writes
             fresh.effect_sites = old.effect_sites
             for p, srcs in old.mutated_params.items():
                 fresh.mutated_params.setdefault(p, set()).update(srcs)
             summaries[key] = fresh
-    for key, summary in summaries.items():  # a project function used by name is not a "global"
-        summary.free_names = {n for n in summary.free_names if n not in graph.name_index}
     for key, sites in graph.call_sites.items():
         if key in summaries:
             summaries[key].opaque_calls = sorted({s.call_name for s in sites if s.status == "unresolved"})
-    return SummaryTable(summaries, pdgs, nodes)
+    return SummaryTable(summaries, pdgs, nodes, shifts)

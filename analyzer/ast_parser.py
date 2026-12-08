@@ -198,7 +198,12 @@ def _parse_file(file_path: str, root_dir: Optional[str] = None) -> Tuple[FileAST
         info = FileASTInfo(file_path=str(path), module_name=path.stem, source="", lines_of_code=0)
         info.parse_error = f"File could not be decoded as Python source: {exc}"
         return info, None
-    lines = source.splitlines()
+    # Split on "\n" only (tokenize.open already normalised \r\n): str.splitlines() also splits at
+    # U+2028, form feed and similar, which Python itself does not treat as line ends, and every
+    # line number from the ast would then point at the wrong text.
+    lines = source.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
 
     if root_dir:
         try:

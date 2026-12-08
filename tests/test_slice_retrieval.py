@@ -42,7 +42,7 @@ class TestRetrieval(unittest.TestCase):
         self.assertNotIn("print", res.render())
         self.assertEqual([e.qualname for e in res.excluded], ["noise"])
         self.assertIn("dependence path", res.excluded[0].reason)
-        self.assertTrue(any("unused" in n.reason or "b" in n.reason for n in res.dropped_args))
+        self.assertTrue(any("argument `b`" in n.reason for n in res.dropped_args))
 
     def test_budget_drops_deepest_functions_and_says_so(self):
         full = retrieve_context(self.graph, "top")
