@@ -70,3 +70,31 @@ class TestRetrieval(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPromptIntegration(unittest.TestCase):
+    def test_slice_retrieval_narrows_dependencies_but_keeps_target_whole(self):
+        from analyzer.pipeline import slice_and_optimize_symbol
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "m.py").write_text(textwrap.dedent(CODE).lstrip("\n"), encoding="utf-8")
+            summary = analyze_codebase(tmp)
+            base, base_prompt, _, _ = slice_and_optimize_symbol(summary, "top", run_verification=False)
+            ctx, prompt, _, _ = slice_and_optimize_symbol(summary, "top", run_verification=False,
+                                                          retrieval="slice")
+        self.assertIn("noise", base.included_symbols)
+        self.assertNotIn("noise", ctx.included_symbols)
+        self.assertIn("helper", ctx.included_symbols)
+        self.assertIn("noise()", ctx.sliced_code)  # the target itself is complete
+        self.assertNotIn('print("noise")', ctx.sliced_code)
+        self.assertIn("whose result its return value does not depend on: noise", prompt)
+        self.assertLess(ctx.sliced_est_tokens, base.sliced_est_tokens)
+
+    def test_default_is_unchanged(self):
+        from analyzer.pipeline import slice_and_optimize_symbol
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "m.py").write_text(textwrap.dedent(CODE).lstrip("\n"), encoding="utf-8")
+            summary = analyze_codebase(tmp)
+            a, pa, _, _ = slice_and_optimize_symbol(summary, "top", run_verification=False)
+            b, pb, _, _ = slice_and_optimize_symbol(summary, "top", run_verification=False, retrieval="callees")
+        self.assertEqual(pa, pb)
+        self.assertEqual(a.sliced_code, b.sliced_code)

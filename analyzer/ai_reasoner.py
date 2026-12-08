@@ -115,6 +115,9 @@ def build_compact_ai_prompt(context_slice: ContextSlice, task: str = "auto") -> 
     not_included = []
     if excluded.get("depth_limited_callees"):
         not_included.append("functions beyond the dependency depth: " + ", ".join(excluded["depth_limited_callees"]))
+    if excluded.get("not_on_dependence_path"):
+        not_included.append("functions the target calls whose result its return value does not depend on: "
+                            + ", ".join(excluded["not_on_dependence_path"]))
     if excluded.get("external_calls"):
         not_included.append("library calls: " + ", ".join(excluded["external_calls"]))
     if excluded.get("unrelated_functions_in_included_files"):

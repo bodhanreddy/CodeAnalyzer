@@ -286,6 +286,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                          help="What the AI prompt asks for: fix real defects, optimize, or review only (default: auto)")
     p_slice.add_argument("--min-confidence", choices=["low", "medium", "high"], default="medium", metavar="LEVEL",
                          help="Lowest-confidence findings to include in the slice and prompt (default: medium)")
+    p_slice.add_argument("--retrieval", choices=["callees", "slice"], default="callees",
+                         help="How callee code is chosen: 'callees' = whole functions within --depth (default); "
+                              "'slice' = only statements the target's return value depends on (target stays complete)")
     p_slice.add_argument("--json", action="store_true", help="Print the slice report as JSON (includes included/excluded lists)")
     p_slice.add_argument("--verify", action="store_true",
                          help="EXECUTE the target and its dependencies to verify the proposed optimization (trusted code only)")
@@ -383,7 +386,7 @@ def _dispatch(args, parser) -> int:
             ctx_slice, prompt, proposal, verification = slice_and_optimize_symbol(
                 summary, args.symbol, max_depth=args.depth,
                 run_verification=args.verify, verify_timeout=args.timeout,
-                min_confidence=args.min_confidence, task=args.task,
+                min_confidence=args.min_confidence, task=args.task, retrieval=args.retrieval,
             )
         except SymbolError as exc:
             print(f"error: {exc}", file=sys.stderr)

@@ -10,6 +10,8 @@
 
 - **Dependence-guided retrieval (Phase 4):** new `retrieve PATH SYMBOL [--line N] [--var V] [--depth N] [--budget TOKENS] [--json]` command (`analyzer/slice_retrieval.py`). Returns only the statements a value depends on, across calls, with the reason each function is included, a list of functions left out and why, uncertain calls, and an optional token budget (deepest functions dropped first). Separate path: `slice` and `--prompt` are unchanged. No similarity search or learned retrieval. Benchmark: `python -m benchmarks.retrieval_run --config B`; three new `shop` cases, one of them a documented gap (mutation through an alias).
 
+- **`slice --retrieval slice`:** opt-in. The callee code in the context and `--prompt` is narrowed to the statements the target's return value depends on (Phase 4 retrieval); the target stays complete, and callees left out are listed under "Not included". Default (`--retrieval callees`) is unchanged.
+
 - **Behavior change:** `slice` no longer executes anything unless you pass `--verify`. Previously every mode, including `--prompt`, could run project code.
 - Verification runs in a separate process with a time limit (`--timeout`, default 60s). Hangs, `sys.exit`, crashes and printed output in analyzed code no longer affect the analyzer. This is not a security sandbox.
 - Only dependencies reached through the call graph (matched by file and qualified name) are loaded; a same-named function in an unrelated file is no longer executed.
