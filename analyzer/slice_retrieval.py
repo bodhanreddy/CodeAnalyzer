@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Set
 
 from .context_reducer import _estimate_tokens, resolve_symbol
 from .dependency_graph import DependencyGraph
+from .models import ContextSlice
 from .interprocedural_analyzer import InterproceduralAnalyzer, InterproceduralSlice, Note
 from .procedure_summaries import SummaryTable, compute_summaries
 
@@ -139,3 +140,46 @@ def retrieve_context(graph: DependencyGraph, symbol: str, line: Optional[int] = 
     return RetrievalResult(
         key, f"line {line}" if line is not None else "return value", included, excluded,
         sl.uncertain, sl.dropped_args, sum(f.tokens for f in included), token_budget)
+
+
+_DEPS_HEADING = "# Dependencies (functions called by the target)"
+
+
+def apply_retrieval(ctx: ContextSlice, graph: DependencyGraph, max_depth: int = 2) -> ContextSlice:
+    """Replace the whole-function dependency block of ``ctx`` with dependence-guided excerpts.
+
+    The target function stays complete (a fix or review task must see all of it); only the
+    code it calls is narrowed to what the target's return value depends on.  Callees that were
+    left out are listed under ``excluded["not_on_dependence_path"]`` so the prompt says so.
+    """
+    target_key = f"{ctx.target_file}::{ctx.target_symbol}"
+    res = retrieve_context(graph, target_key, max_depth=max_depth)
+    deps = [f for f in res.included if f.key != target_key]
+    blocks = [
+        f"# [DEPENDENCY] {f.qualname}  {Path(f.file_path).name}:{f.lines[0] if f.lines else ''}"
+        f" - {'; '.join(dict.fromkeys(f.reasons))}\n{f.code}" for f in deps
+    ]
+    old_text = ctx.sections.get("dependencies")
+    if old_text is not None:
+        old_block = f"{_DEPS_HEADING}\n{old_text}"
+        new_block = f"{_DEPS_HEADING}\n" + "\n\n".join(blocks) if blocks else ""
+        code = ctx.sliced_code.replace(old_block + "\n\n", new_block + ("\n\n" if blocks else ""), 1)
+        if code == ctx.sliced_code:
+            code = ctx.sliced_code.replace(old_block, new_block, 1)
+        ctx.sliced_code = code
+        if blocks:
+            ctx.sections["dependencies"] = "\n\n".join(blocks)
+        else:
+            ctx.sections.pop("dependencies", None)
+    kept_names = {ctx.target_symbol} | {f.qualname for f in deps}
+    dropped_names = sorted(n for n in ctx.included_symbols if n not in kept_names)
+    ctx.included_symbols = [n for n in ctx.included_symbols if n in kept_names]
+    ctx.issues = [i for i in ctx.issues if i.symbol not in dropped_names]
+    ctx.excluded = dict(ctx.excluded)
+    ctx.excluded["not_on_dependence_path"] = dropped_names
+    ctx.sliced_chars = len(ctx.sliced_code)
+    ctx.sliced_lines = ctx.sliced_code.count("\n") + 1
+    ctx.sliced_est_tokens = _estimate_tokens(ctx.sliced_code)
+    if ctx.original_chars:
+        ctx.reduction_pct = round(100 * (1 - ctx.sliced_chars / ctx.original_chars), 1)
+    return ctx

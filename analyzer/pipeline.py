@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from .slice_retrieval import apply_retrieval
 from .ai_reasoner import build_compact_ai_prompt, propose_optimization
 from .ast_parser import count_skipped_files, parse_codebase
 from .context_reducer import extract_context_slice
@@ -192,6 +193,7 @@ def slice_and_optimize_symbol(
     min_confidence: str = "medium",
     task: str = "auto",
     verify_timeout: float = DEFAULT_TIMEOUT,
+    retrieval: str = "callees",
 ) -> Tuple[ContextSlice, str, Optional[OptimizationProposal], Optional[VerificationResult]]:
     ctx_slice = extract_context_slice(
         target_symbol=target_symbol,
@@ -201,6 +203,8 @@ def slice_and_optimize_symbol(
         max_depth=max_depth,
         min_confidence=min_confidence,
     )
+    if retrieval == "slice":  # opt-in: narrow the callee code to what the target's value depends on
+        ctx_slice = apply_retrieval(ctx_slice, summary.dependency_graph, max_depth=max_depth)
     ai_prompt = build_compact_ai_prompt(ctx_slice, task=task)
 
     graph = summary.dependency_graph
