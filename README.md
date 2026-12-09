@@ -71,6 +71,11 @@ The analysis is conservative and intraprocedural. It does not yet implement a fu
 - `analyzer/rules.py`: tree-walking rules (defects, complexity, loops, exceptions), noqa handling, and the taint/pattern merge.
 - `analyzer/call_rules.py`: one small registered function per call-based rule (`SEC-001`..`SEC-009`, `OPT-004/006/009`).
 - `analyzer/dependency_graph.py` and `analyzer/context_reducer.py`: build call/dependency relationships and produce dependency-aware context slices.
+- `analyzer/call_sites.py`: one record per call expression, with how each argument binds to the callee's parameters and whether the call is `resolved`, `possible` (several candidates) or `unresolved`.
+- `analyzer/program_dependence_graph.py`: statement-level dependence graph of one function (control flow, reaching definitions, control dependence) with backward and forward slicing.
+- `analyzer/procedure_summaries.py`: per-function summaries (parameters that reach the return value, parameters it mutates, global writes), carried up through calls.
+- `analyzer/interprocedural_analyzer.py`: backward slicing across calls using the call sites and summaries; reports what it skipped and what is uncertain.
+- `analyzer/slice_retrieval.py`: turns that slice into labelled context (included, left out, uncertain) with an optional token budget; used by `retrieve` and `slice --retrieval slice`.
 - `analyzer/ai_reasoner.py`: runs deterministic AST rewrites first and prepares compact context for optional external AI reasoning.
 - `analyzer/bytecode_analyzer.py`: inspects compiled function bytecode without executing module-level code.
 - `analyzer/verifier.py`: performs syntax, behavior, exception, mutation, runtime, and memory checks.
@@ -96,6 +101,8 @@ Every command has its own `--help` (e.g. `python -m analyzer.cli analyze --help`
 |---|---|---|
 | `analyze <path>` | Scans a file or folder, prints a ranked issue list | No |
 | `slice <path> <function>` | Extracts the function plus the code it needs (callees, globals, classes, imports, real call sites) and says what was left out | Only with `--verify` |
+| `retrieve <path> <function>` | Statements a function's return value depends on, across calls, with the reason each function is included, what was left out, and what is uncertain | No |
+| `pdg <file> <function> --line N` | Statement-level slice inside one function: what influences line N (or `--forward`: what it influences) | No |
 | `cfg <file> <function>` | Prints a function's control-flow graph as JSON | No |
 | `taint <file>` | Traces untrusted input to dangerous calls | No |
 | `demo` | Runs everything on the bundled `sample_project` | Yes (sample only) |
@@ -117,7 +124,7 @@ Exit codes (all commands): `0` success; `1` findings at or above `--fail-on`, or
 
 ### `slice` options and what a slice contains
 
-`--depth N` (call-graph hops, default 2), `--prompt` (print only the AI prompt), `--task auto|fix|optimize|review` (what the prompt asks the AI to do), `--min-confidence LEVEL` (findings to include, default `medium`), `--json` (machine-readable report), `--verify` (check the proposed optimization by running it), `--timeout SECONDS` (limit for `--verify`, default 60). The default report may include a proposed optimization, but **nothing is executed unless you pass `--verify`** - use it on trusted code only. `--verify` cannot be combined with `--prompt` or `--json`.
+`--depth N` (call-graph hops, default 2), `--retrieval callees|slice` (how callee code is chosen, see below; default `callees`), `--prompt` (print only the AI prompt), `--task auto|fix|optimize|review` (what the prompt asks the AI to do), `--min-confidence LEVEL` (findings to include, default `medium`), `--json` (machine-readable report), `--verify` (check the proposed optimization by running it), `--timeout SECONDS` (limit for `--verify`, default 60). The default report may include a proposed optimization, but **nothing is executed unless you pass `--verify`** - use it on trusted code only. `--verify` cannot be combined with `--prompt` or `--json`.
 
 Python API: `slice_and_optimize_symbol(...)` still verifies by default; pass `run_verification=False` to execute nothing. `verify_optimization(...)` always executes the code it is given; its `extra_globals` argument was replaced by `dependency_sources` (a list of source strings).
 
@@ -126,6 +133,24 @@ The function can be named `name`, `Class.method`, or `path/file.py::name`. If a 
 A slice contains, in this order: the imports actually used; module-level constants/config the code reads (including ones imported from other project files, inlined); classes it references; the functions it calls (up to `--depth`); the target; and the real call sites that call it today (with their arguments). Decorators and default-value expressions are included. The report also lists what was **left out**: callees beyond `--depth`, library calls, and the count of unrelated functions/files. Token figures are estimates (about 4 characters per token), not model-counted.
 
 `--prompt` output is organised for an AI, in this order: the target; **behavior that must not change** (signature, what it returns and raises, arguments it mutates, module state it writes, I/O/random/time calls - all read from the code); **how it is called today** (real call sites and the argument values seen, or an explicit "unknown input ranges" when there are no callers); **findings grouped by confidence** (probably real / check before acting / weak signals), each with the flagged line and a "verify" hint, and findings in dependencies marked do-not-edit; the code; what was left out; and a response format that makes the AI say which findings it rejected as false positives and how each preserved behavior is kept. Advice about dependencies and low-confidence hints are left out and counted.
+
+### Dependence-guided retrieval (`retrieve`, `slice --retrieval slice`)
+
+The default slice pastes whole callee functions up to `--depth`. `retrieve` instead keeps only the statements the function's **return value** depends on, following calls only as far as each call needs:
+
+```bash
+python -m analyzer.cli retrieve ./your_project process_payment            # text, with "Left out" and "Uncertain" lists
+python -m analyzer.cli retrieve ./your_project process_payment --budget 400 --json
+python -m analyzer.cli slice ./your_project process_payment --prompt --retrieval slice
+```
+
+Options for `retrieve`: `--line N` (slice from a line instead of the return value), `--var NAME` (only follow that variable at `--line`), `--depth N` (call depth, default 3), `--budget TOKENS` (drop the deepest functions first and say so), `--json`.
+
+What you get: for each function, the lines that matter and why it is there (for example "return value used at file.py:20"); the functions that were reachable but left out, with the reason (not on a dependence path, depth limit, budget); calls that could not be decided (unresolved, or several possible targets); and arguments dropped because the callee ignores them. Arguments that contain a call or a `:=` are never dropped.
+
+With `slice --retrieval slice` the target function stays complete and only its callee code is narrowed. Use the default for fix and review tasks if the task may involve a callee that is called only for side effects (logging, notifications): such a callee is left out when the return value does not depend on it. The prompt names what was left out.
+
+On the retrieval benchmark (6 small cases, same depth) this gives precision 1.0 against 0.68 and about 70% fewer tokens, but recall 0.78 against 0.95, so it can miss code the default finds. Treat it as opt-in.
 
 ## What gets analyzed (and what does not)
 
@@ -173,6 +198,10 @@ Every finding has a confidence, separate from severity: **high** (pattern defini
 
 `tests/test_benchmark.py` fails the test suite if any of this regresses. When you fix a false positive or add a rule, add the case to the corpus first. The corpus is small and written by the analyzer's author, so a perfect score means "no known regressions", not "accurate on all code"; grow it with real-world cases.
 
+`python -m benchmarks.retrieval_run [--config B]` scores context retrieval: precision and recall of the functions included for a target against functions a reader must see and ones known to be irrelevant, plus tokens. Configuration A is the default fixed-depth slice, B is `retrieve`. Baselines are in `benchmarks/golden/` and `tests/test_retrieval_baseline.py` fails if either gets worse. `--update` re-records them.
+
+The slicing code is also checked by differential fuzz tests (`tests/test_slice_fuzz.py`): random programs are cut down to their slice, everything else becomes `pass`, and both versions are run on the same inputs. `tests/test_adversarial.py` holds hand-written awkward cases; known gaps are kept as expected failures so they stay visible.
+
 Run the tests with `python -m pytest -q` or `python -m unittest discover -s tests -v`.
 
 ## Research basis and how it informs this implementation
@@ -186,12 +215,16 @@ The following research informed design choices. The implementation is intentiona
 5. **Cyclomatic complexity** — Thomas J. McCabe, “A Complexity Measure,” IEEE Transactions on Software Engineering, 1976. DOI: [10.1109/TSE.1976.233837](https://doi.org/10.1109/TSE.1976.233837). This underpins the McCabe decision-path metric already extracted by the parser and now included in summary-level maintainability metrics.
 6. **Python-specific interprocedural analysis (preprint)** — Zinan Gu, Haoxiang Yan, and Peisen Yao, “PyFlow: An Inter-procedural Static Analysis Framework for Python,” arXiv:2608.07026 (2026). [arXiv record](https://arxiv.org/abs/2608.07026). This recent preprint discusses Python-specific challenges such as dynamic dispatch, descriptors, exceptions, and interprocedural flow. It reinforces why a lightweight AST implementation should clearly state its scope rather than claim full program coverage.
 
+7. **Interprocedural slicing** — Susan Horwitz, Thomas Reps and David Binkley, “Interprocedural Slicing Using Dependence Graphs,” ACM TOPLAS, 1990. The `retrieve` command is a summary-based approximation that keeps call-site-specific argument binding. It does not build the system dependence graph or use the linkage grammar of the paper.
+8. **Similarity-based and learned retrieval** — DraCo (dataflow-guided retrieval), GraphCoder (code context graph retrieval) and DyRetriever (partial dependency graph retrieval) were studied but are **not implemented**. Retrieval here follows dependences only; it does no similarity search or embedding.
+
 ## Current limitations
 
 - Only Python is supported; no multi-language analysis.
 - Rules are a fixed, hand-written set; absence of findings is not proof of safety.
 - Module-level code is not taint-traced.
 
+- Slicing (`retrieve`, `pdg`, `slice --retrieval slice`) has no alias or heap analysis, matches calls by name and signature, and does not model state shared through globals, `nonlocal` closures, or objects changed in another method (except through `self`). A `return` inside `try` with a `return` in `finally` is not modelled. Slices preserve return values, not exceptions. Very large single functions (thousands of statements) are slow.
 - Python's dynamic features (reflection, monkey-patching, dynamic imports, descriptors, metaclasses, and runtime-generated code) limit static resolution.
 - Taint analysis does not perform full interprocedural or heap/alias analysis and has no universal sanitizer model.
 - CFG construction is structured and conservative, not a complete CPython control-flow semantics implementation.
